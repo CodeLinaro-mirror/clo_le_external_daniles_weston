@@ -41,8 +41,10 @@
 #define ARRAY_LENGTH(a) (sizeof (a) / sizeof (a)[0])
 
 enum run_mode {
+	RUN_MODE_BURST,
 	RUN_MODE_FEEDBACK,
 	RUN_MODE_FEEDBACK_IDLE,
+	RUN_MODE_QUEUE_FEEDBACK,
 	RUN_MODE_PRESENT,
 };
 
@@ -88,6 +90,7 @@ struct window {
 	struct display *display;
 	int width, height;
 	enum run_mode mode;
+	int randomized;
 	struct wl_surface *surface;
 	struct wl_shell_surface *shell_surface;
 
@@ -103,6 +106,22 @@ struct window {
 };
 
 #define NSEC_PER_SEC 1000000000
+
+static void
+timespec_add_nsec(struct timespec *result,
+		  const struct timespec *base, int64_t ns)
+{
+	lldiv_t v;
+
+	v = lldiv(base->tv_nsec + ns, NSEC_PER_SEC);
+	if (v.rem < 0) {
+		--v.quot;
+		v.rem += NSEC_PER_SEC;
+	}
+
+	result->tv_sec = base->tv_sec + v.quot;
+	result->tv_nsec = v.rem;
+}
 
 static void
 buffer_release(void *data, struct wl_buffer *buffer)
@@ -195,7 +214,7 @@ static const struct wl_shell_surface_listener shell_surface_listener = {
 
 static struct window *
 create_window(struct display *display, int width, int height,
-	      enum run_mode mode)
+	      enum run_mode mode, int randomized)
 {
 	struct window *window;
 	int ret;
@@ -205,7 +224,7 @@ create_window(struct display *display, int width, int height,
 		return NULL;
 
 	window->mode = mode;
-	window->callback = NULL;
+	window->randomized = randomized;
 	wl_list_init(&window->feedback_list);
 	window->display = display;
 	window->width = width;
@@ -422,12 +441,14 @@ feedback_presented(void *data,
 	t2p = timespec_diff_to_usec(&feedback->present, &feedback->target);
 
 	switch (window->mode) {
+	case RUN_MODE_QUEUE_FEEDBACK:
 	case RUN_MODE_PRESENT:
 		printf("%6u: c2p %4u ms, p2p %5d us, t2p %6d us, [%s] "
 			"seq %" PRIu64 "\n", feedback->frame_no, c2p,
 			p2p, t2p,
 			pflags_to_str(flags, flagstr, sizeof(flagstr)), seq);
 		break;
+	case RUN_MODE_BURST:
 	case RUN_MODE_FEEDBACK:
 	case RUN_MODE_FEEDBACK_IDLE:
 		printf("%6u: f2c %2u ms, c2p %2u ms, f2p %2u ms, p2p %5d us, "
@@ -459,7 +480,8 @@ static const struct presentation_feedback_listener feedback_listener = {
 };
 
 static void
-window_create_feedback(struct window *window, uint32_t frame_stamp)
+window_create_feedback(struct window *window, uint32_t frame_stamp,
+		       struct timespec *target)
 {
 	static unsigned seq;
 	struct presentation *pres = window->display->presentation;
@@ -482,7 +504,11 @@ window_create_feedback(struct window *window, uint32_t frame_stamp)
 	feedback->frame_no = seq;
 	clock_gettime(window->display->clk_id, &feedback->commit);
 	feedback->frame_stamp = frame_stamp;
-	feedback->target = feedback->commit;
+
+	if (target)
+		feedback->target = *target;
+	else
+		feedback->target = feedback->commit;
 
 	wl_list_insert(&window->feedback_list, &feedback->link);
 }
@@ -518,13 +544,51 @@ redraw_mode_feedback(void *data, struct wl_callback *callback, uint32_t time)
 	wl_callback_add_listener(window->callback,
 				 &frame_listener_mode_feedback, window);
 
-	window_create_feedback(window, time);
+	window_create_feedback(window, time, NULL);
 	window_commit_next(window);
 }
 
 static const struct wl_callback_listener frame_listener_mode_feedback = {
 	redraw_mode_feedback
 };
+
+static void
+presentation_queue_timespec(struct presentation *pres, struct wl_surface *s,
+			    const struct timespec *ts)
+{
+	uint32_t flags = 0;
+	uint64_t secs = ts->tv_sec;
+
+	presentation_queue(pres, s, secs >> 32, secs & 0xffffffff, ts->tv_nsec,
+			   flags);
+}
+
+struct index_element {
+	int index;
+	int key;
+};
+
+static int
+index_element_cmp(const void *a, const void * b)
+{
+	const struct index_element *ia = a;
+	const struct index_element *ib = b;
+
+	return ia->key - ib->key;
+}
+
+static void
+randomize_sequence(struct index_element *arr, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		arr[i].index = i;
+		arr[i].key = random();
+	}
+
+	qsort(arr, n, sizeof *arr, index_element_cmp);
+}
 
 static const struct presentation_feedback_listener feedkick_listener;
 
@@ -539,6 +603,57 @@ window_feedkick(struct window *window)
 }
 
 static void
+queue_more_frames(struct window *window, const struct timespec *base)
+{
+	struct presentation *pres = window->display->presentation;
+	const int n = window->num_buffers;
+	int begin = window->next;
+	int count = 0;
+	int i;
+	struct index_element ie[100];
+
+	assert(ARRAY_LENGTH(ie) >= (unsigned)n);
+
+	while (count < n && !window->buffers[(count + begin) % n].busy)
+		count++;
+
+	if (count < 1) {
+		fprintf(stderr, "Error: All busy?!\n");
+		exit(EXIT_FAILURE);
+	}
+
+	randomize_sequence(ie, count);
+	for (i = 0; i < count; i++) {
+		int ind;
+		struct buffer *buffer;
+		struct timespec target;
+
+		if (window->randomized)
+			ind = ie[i].index;
+		else
+			ind = i;
+
+		buffer = &window->buffers[(begin + ind) % n];
+
+		timespec_add_nsec(&target, base,
+				  (ind + 2) * window->refresh_nsec);
+		presentation_queue_timespec(pres, window->surface, &target);
+
+		if (ind == count - 2)
+			window_feedkick(window);
+
+		if (window->mode == RUN_MODE_QUEUE_FEEDBACK)
+			window_create_feedback(window, 0, &target);
+
+		wl_surface_attach(window->surface, buffer->buffer, 0, 0);
+		wl_surface_commit(window->surface);
+		buffer->busy = 1;
+	}
+
+	window->next = (begin + count) % n;
+}
+
+static void
 feedkick_presented(void *data,
 		   struct presentation_feedback *presentation_feedback,
 		   uint32_t tv_sec_hi,
@@ -550,13 +665,19 @@ feedkick_presented(void *data,
 		   uint32_t flags)
 {
 	struct window *window = data;
+	struct timespec base;
 
 	presentation_feedback_destroy(presentation_feedback);
+	timespec_from_proto(&base, tv_sec_hi, tv_sec_lo, tv_nsec);
 	window->refresh_nsec = refresh_nsec;
 
 	switch (window->mode) {
+	case RUN_MODE_QUEUE_FEEDBACK:
+	case RUN_MODE_BURST:
+		queue_more_frames(window, &base);
+		break;
 	case RUN_MODE_PRESENT:
-		window_create_feedback(window, 0);
+		window_create_feedback(window, 0, NULL);
 		window_feedkick(window);
 		window_commit_next(window);
 		break;
@@ -571,19 +692,11 @@ feedkick_discarded(void *data,
 		   struct presentation_feedback *presentation_feedback)
 {
 	struct window *window = data;
+	struct timespec base;
 
 	presentation_feedback_destroy(presentation_feedback);
-
-	switch (window->mode) {
-	case RUN_MODE_PRESENT:
-		window_create_feedback(window, 0);
-		window_feedkick(window);
-		window_commit_next(window);
-		break;
-	case RUN_MODE_FEEDBACK:
-	case RUN_MODE_FEEDBACK_IDLE:
-		assert(0 && "bad mode");
-	}
+	clock_gettime(window->display->clk_id, &base);
+	queue_more_frames(window, &base);
 }
 
 static const struct presentation_feedback_listener feedkick_listener = {
@@ -597,7 +710,10 @@ firstdraw_mode_burst(struct window *window)
 {
 	switch (window->mode) {
 	case RUN_MODE_PRESENT:
-		window_create_feedback(window, 0);
+	case RUN_MODE_QUEUE_FEEDBACK:
+		window_create_feedback(window, 0, NULL);
+		break;
+	case RUN_MODE_BURST:
 		break;
 	case RUN_MODE_FEEDBACK:
 	case RUN_MODE_FEEDBACK_IDLE:
@@ -797,10 +913,13 @@ usage(const char *prog, int exit_code)
 {
 	fprintf(stderr, "Usage: %s [mode] [options]\n"
 		"where 'mode' is one of\n"
+		"  -b\trun in burst mode\n"
 		"  -f\trun in feedback mode (default)\n"
 		"  -i\trun in feedback-idle mode; sleep 1s between frames\n"
 		"  -p\trun in low-latency presentation mode\n"
-		"and 'options' may include\n",
+		"  -q\trun in queue (burst) mode with feedback\n"
+		"and 'options' may include\n"
+		"  -n\tdo not randomize the queueing order\n\n",
 		prog);
 
 	fprintf(stderr, "Printed timing statistics, depending on mode:\n"
@@ -824,21 +943,28 @@ main(int argc, char **argv)
 	struct window *window;
 	int ret = 0;
 	enum run_mode mode = RUN_MODE_FEEDBACK;
+	int randomized = 1;
 	int i;
 
 	for (i = 1; i < argc; i++) {
-		if (strcmp("-f", argv[i]) == 0)
+		if (strcmp("-b", argv[i]) == 0)
+			mode = RUN_MODE_BURST;
+		else if (strcmp("-f", argv[i]) == 0)
 			mode = RUN_MODE_FEEDBACK;
 		else if (strcmp("-i", argv[i]) == 0)
 			mode = RUN_MODE_FEEDBACK_IDLE;
 		else if (strcmp("-p", argv[i]) == 0)
 			mode = RUN_MODE_PRESENT;
+		else if (strcmp("-q", argv[i]) == 0)
+			mode = RUN_MODE_QUEUE_FEEDBACK;
+		else if (strcmp("-n", argv[i]) == 0)
+			randomized = 0;
 		else
 			usage(argv[0], EXIT_FAILURE);
 	}
 
 	display = create_display();
-	window = create_window(display, 250, 250, mode);
+	window = create_window(display, 250, 250, mode, randomized);
 	if (!window)
 		return 1;
 
@@ -854,6 +980,8 @@ main(int argc, char **argv)
 	case RUN_MODE_FEEDBACK_IDLE:
 		redraw_mode_feedback(window, NULL, 0);
 		break;
+	case RUN_MODE_QUEUE_FEEDBACK:
+	case RUN_MODE_BURST:
 	case RUN_MODE_PRESENT:
 		firstdraw_mode_burst(window);
 		break;
