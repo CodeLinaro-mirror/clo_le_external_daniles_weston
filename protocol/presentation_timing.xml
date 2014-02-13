@@ -27,7 +27,7 @@
     THIS SOFTWARE.
   </copyright>
 
-  <interface name="presentation" version="1">
+  <interface name="presentation" version="2">
     <description summary="timed presentation related wl_surface requests">
 
 <!-- Introduction -->
@@ -52,6 +52,10 @@
       presentation time can differ from the compositor's predicted
       display update time and the update's target time, especially
       when the compositor misses its target vertical blanking period.
+
+<!-- Queueing updates -->
+      Support is also available for queueing updates with specified
+      target times.
     </description>
 
     <enum name="error">
@@ -91,7 +95,7 @@
            summary="new feedback object"/>
     </request>
 
-    <event name="clock_id">
+   <event name="clock_id">
       <description summary="clock ID for timestamps">
         This event tells the client in which clock domain the
         compositor interprets the timestamps used by the presentation
@@ -128,6 +132,86 @@
 
       <arg name="clk_id" type="uint" summary="platform clock identifier"/>
     </event>
+
+    <enum name="queue">
+      <description summary="queueing flags">
+        The no-skip flag will cause the compositor to never discard
+        the flagged update. Instead, it will postpone following
+        updates to the next output refresh cycle if needed to ensure,
+        that this update will be on screen for at least one refresh
+        cycle. The surface's current timestamp is ignored when
+        considering a no-skip update. Note, that the ordering between
+        queued updates is still determined by the target timestamp.
+
+        Normally, the compositor will try to match the given target
+        timestamp to the closest refresh cycle, which means that the
+        update may hit the screen slightly earlier than requested.
+        Not-before flag guarantees that the update is never shown
+        before the given target time.
+      </description>
+
+      <entry name="no_skip" value="1" summary="never skip this update"/>
+      <entry name="not_before" value="2"
+             summary="do not show the update before the target time"/>
+    </enum>
+
+    <request name="queue">
+      <description summary="queue the buffer for later presentation">
+        This request changes the behaviour of the very next
+        wl_surface.commit of the given wl_surface and that commit
+        only. Instead of immediately applying the pending wl_surface
+        state as defined in wl_surface.commit, the commit will queue a
+        new content update, using the pending buffer state only.
+
+        For a more detailed description and what is buffer state, see
+        the documentation for presentation interface.
+
+        The value of the target timestamp is in the presentation clock
+        domain, see presentation.clock_id.
+
+        The flags is a bit field with bits from the queue enum. These
+        modify the processing of the queued content update.
+
+        If queue request has already been sent for the unfinished
+        content update submission on the given wl_surface, a new queue
+        request will override the previous one.
+
+        If tv_nsec is not in [0, 999999999], the protocol error
+        'invalid_timestamp' is generated. If flags contains unknown bits
+        set, the protocol error 'invalid_flag' is generated.
+      </description>
+
+      <arg name="surface" type="object" interface="wl_surface"
+           summary="target surface"/>
+      <arg name="tv_sec_hi" type="uint"
+           summary="high 32 bits of the seconds part of the target timestamp"/>
+      <arg name="tv_sec_lo" type="uint"
+           summary="low 32 bits of the seconds part of the target timestamp"/>
+      <arg name="tv_nsec" type="uint"
+           summary="nanoseconds part of the target timestamp"/>
+      <arg name="flags" type="uint" summary="queueing flags"/>
+    </request>
+
+    <request name="discard_queue">
+      <description summary="discard the whole queue of the given surface">
+        This request discards the whole remaining content update queue
+        of the given wl_surface. Once the compositor has processed
+        this request, no more queued updates will happen on the
+        surface until the client queues new updates. Discard_queue is
+        processed immediately when the compositor dispatches the
+        request.
+
+        A client can issue a wl_display.sync after this, and once the
+        sync returns, the client has received all
+        presentation_feedback.discarded events resulting from the
+        discard_queue. However, presentation_feedback.presented events
+        may arrive later if the compositor executed a queued content
+        update before the discard_queue.
+      </description>
+
+      <arg name="surface" type="object" interface="wl_surface"
+           summary="target surface"/>
+    </request>
 
   </interface>
 

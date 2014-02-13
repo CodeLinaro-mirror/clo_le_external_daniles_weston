@@ -421,6 +421,58 @@ region_init_infinite(pixman_region32_t *region)
 				  UINT32_MAX, UINT32_MAX);
 }
 
+struct weston_timestamp {
+	int ref_count;
+	struct timespec stamp;
+};
+
+static struct weston_timestamp *
+weston_timestamp_ref(struct weston_timestamp *ts)
+{
+	++ts->ref_count;
+	return ts;
+}
+
+static struct weston_timestamp *
+weston_timestamp_create(void)
+{
+	struct weston_timestamp *ts;
+
+	ts = malloc(sizeof *ts);
+	if (!ts)
+		return NULL;
+
+	ts->ref_count = 1;
+	ts->stamp.tv_sec = 0;
+	ts->stamp.tv_nsec = -1;
+
+	return ts;
+}
+
+static void
+weston_timestamp_unref(struct weston_timestamp *ts)
+{
+	if (!ts)
+		return;
+
+	if (--ts->ref_count)
+		return;
+
+	free(ts);
+}
+
+static const struct timespec *
+weston_timestamp_get_time(const struct weston_timestamp *ts)
+{
+	if (!ts)
+		return NULL;
+
+	if (ts->stamp.tv_nsec < 0)
+		return NULL;
+
+	return &ts->stamp;
+}
+
 static struct weston_subsurface *
 weston_surface_to_subsurface(struct weston_surface *surface);
 
@@ -568,6 +620,8 @@ weston_surface_state_init(struct weston_surface_state *state)
 	wl_list_init(&state->frame_callback_list);
 	wl_list_init(&state->feedback_list);
 
+	state->target_timestamp.tv_nsec = -1;
+
 	state->buffer_viewport.buffer.transform = WL_OUTPUT_TRANSFORM_NORMAL;
 	state->buffer_viewport.buffer.scale = 1;
 	state->buffer_viewport.buffer.src_width = wl_fixed_from_int(-1);
@@ -642,6 +696,8 @@ weston_surface_create(struct weston_compositor *compositor)
 
 	wl_list_init(&surface->subsurface_list);
 	wl_list_init(&surface->subsurface_list_pending);
+
+	wl_list_init(&surface->queue_list);
 
 	return surface;
 }
@@ -1600,6 +1656,196 @@ weston_surface_reset_pending_buffer(struct weston_surface *surface)
 	surface->pending.buffer_viewport.changed = 0;
 }
 
+struct weston_queued_update {
+	struct wl_list queue_link;
+	struct timespec timestamp;
+	uint32_t queue_flags;
+	struct weston_buffer_reference buffer_ref;
+	struct wl_list feedback_list;
+	struct weston_buffer_viewport buffer_viewport;
+};
+
+#define NSEC_PER_SEC 1000000000
+#define ONE_PER_PICO 1000000000000
+
+static int
+timespec_cmp(const struct timespec *a, const struct timespec *b)
+{
+	assert(a->tv_nsec >= 0 && a->tv_nsec < NSEC_PER_SEC);
+	assert(b->tv_nsec >= 0 && b->tv_nsec < NSEC_PER_SEC);
+
+	if (a->tv_sec < b->tv_sec)
+		return -1;
+
+	if (a->tv_sec > b->tv_sec)
+		return 1;
+
+	if (a->tv_nsec < b->tv_nsec)
+		return -1;
+
+	if (a->tv_nsec > b->tv_nsec)
+		return 1;
+
+	return 0;
+}
+
+static void
+weston_surface_queue_insert_update(struct weston_surface *surface,
+				   struct weston_queued_update *update)
+{
+	struct weston_queued_update *pos = NULL;
+	struct weston_queued_update *tmp;
+
+	/* Optimal for adding in increasing timestamp order,
+	 * worst case for adding in decreasing timestamp order. */
+	wl_list_for_each_reverse(tmp, &surface->queue_list, queue_link) {
+		if (timespec_cmp(&update->timestamp, &tmp->timestamp) >= 0) {
+			pos = tmp;
+			break;
+		}
+	}
+
+	if (pos)
+		wl_list_insert(&pos->queue_link, &update->queue_link);
+	else
+		wl_list_insert(&surface->queue_list, &update->queue_link);
+}
+
+static void
+weston_surface_queue_update(struct weston_surface *surface)
+{
+	struct weston_queued_update *update;
+
+	assert(surface->resource);
+
+	update = calloc(1, sizeof *update);
+	if (!update) {
+		wl_resource_post_no_memory(surface->resource);
+		return;
+	}
+
+	update->timestamp = surface->pending.target_timestamp;
+	update->queue_flags = surface->pending.queue_flags;
+	weston_buffer_reference(&update->buffer_ref, surface->pending.buffer);
+	update->buffer_viewport.buffer =
+		surface->pending.buffer_viewport.buffer;
+
+	wl_list_init(&update->feedback_list);
+	wl_list_insert_list(&update->feedback_list,
+			    &surface->pending.feedback_list);
+	wl_list_init(&surface->pending.feedback_list);
+
+	weston_surface_reset_pending_buffer(surface);
+	surface->pending.target_timestamp.tv_nsec = -1;
+
+	weston_surface_queue_insert_update(surface, update);
+
+	weston_surface_schedule_repaint(surface);
+}
+
+static void
+weston_surface_attach(struct weston_surface *surface,
+		      struct weston_buffer *buffer);
+
+static void
+weston_surface_commit_queued_update_destroy(struct weston_surface *surface,
+					    struct weston_queued_update *update)
+{
+	/* Intentionally ignore weston_subsurface::synchronized. */
+
+	surface->buffer_viewport.buffer = update->buffer_viewport.buffer;
+
+	weston_surface_attach(surface, update->buffer_ref.buffer);
+
+	if (surface->configure)
+		surface->configure(surface, 0, 0);
+
+	pixman_region32_fini(&surface->damage);
+	pixman_region32_init_rect(&surface->damage, 0, 0,
+				  surface->width, surface->height);
+
+	wl_list_insert_list(&surface->feedback_list, &update->feedback_list);
+
+	weston_buffer_reference(&update->buffer_ref, NULL);
+	wl_list_remove(&update->queue_link);
+	free(update);
+	/* Do not schedule a repaint, because we are called from repaint. */
+}
+
+static void
+weston_queued_update_destroy(struct weston_queued_update *update)
+{
+	wl_list_remove(&update->queue_link);
+	weston_buffer_reference(&update->buffer_ref, NULL);
+	weston_presentation_feedback_discard_list(&update->feedback_list);
+	free(update);
+}
+
+static int
+weston_surface_queue_process(struct weston_surface *surface,
+			     const struct timespec *target,
+			     const struct timespec *cutoff)
+{
+	struct weston_queued_update *update = NULL;
+	struct weston_queued_update *pos;
+	const struct timespec *current = NULL;
+
+	wl_list_for_each(pos, &surface->queue_list, queue_link) {
+		const struct timespec *ref = cutoff;
+
+		if (pos->queue_flags & PRESENTATION_QUEUE_NOT_BEFORE)
+			ref = target;
+
+		if (timespec_cmp(&pos->timestamp, ref) >= 0)
+			break;
+
+		if (update)
+			weston_queued_update_destroy(update);
+		update = pos;
+
+		if (update->queue_flags & PRESENTATION_QUEUE_NO_SKIP)
+			break;
+	}
+
+	if (!update)
+		goto out;
+
+	if (!(update->queue_flags & PRESENTATION_QUEUE_NO_SKIP)) {
+		/*
+		 * If the surface had no content yet, we should accept the
+		 * chosen update from the queue always. The below would
+		 * discard it if the update timestamp was before 'target'.
+		 * However, the surface always has content, because we get
+		 * here from repaint, which does not process surfaces unless
+		 * they are mapped.
+		 */
+
+		current = weston_timestamp_get_time(surface->presentation_time);
+		if (!current)
+			current = target;
+
+		if (timespec_cmp(&update->timestamp, current) < 0) {
+			weston_queued_update_destroy(update);
+			goto out;
+		}
+	}
+
+	weston_surface_commit_queued_update_destroy(surface, update);
+
+out:
+	/* Return true, if there are more updates still queued. */
+	return !wl_list_empty(&surface->queue_list);
+}
+
+static void
+weston_surface_discard_queue(struct weston_surface *surface)
+{
+	struct weston_queued_update *update, *tmp;
+
+	wl_list_for_each_safe(update, tmp, &surface->queue_list, queue_link)
+		weston_queued_update_destroy(update);
+}
+
 WL_EXPORT void
 weston_view_destroy(struct weston_view *view)
 {
@@ -1638,6 +1884,7 @@ weston_surface_destroy(struct weston_surface *surface)
 
 	wl_signal_emit(&surface->destroy_signal, &surface->resource);
 
+	assert(wl_list_empty(&surface->queue_list));
 	assert(wl_list_empty(&surface->subsurface_list_pending));
 	assert(wl_list_empty(&surface->subsurface_list));
 
@@ -1656,6 +1903,7 @@ weston_surface_destroy(struct weston_surface *surface)
 		wl_resource_destroy(cb->resource);
 
 	weston_presentation_feedback_discard_list(&surface->feedback_list);
+	weston_timestamp_unref(surface->presentation_time);
 
 	free(surface);
 }
@@ -1664,6 +1912,8 @@ static void
 destroy_surface(struct wl_resource *resource)
 {
 	struct weston_surface *surface = wl_resource_get_user_data(resource);
+
+	weston_surface_discard_queue(surface);
 
 	/* Set the resource to NULL, since we don't want to leave a
 	 * dangling pointer if the surface was refcounted and survives
@@ -1749,6 +1999,8 @@ weston_surface_attach(struct weston_surface *surface,
 		      struct weston_buffer *buffer)
 {
 	weston_buffer_reference(&surface->buffer_ref, buffer);
+	weston_timestamp_unref(surface->presentation_time);
+	surface->presentation_time = NULL;
 
 	if (!buffer) {
 		if (weston_surface_is_mapped(surface))
@@ -2028,6 +2280,118 @@ weston_output_take_feedback_list(struct weston_output *output,
 	wl_list_init(&surface->feedback_list);
 }
 
+static void
+timespec_add_nsec(struct timespec *result,
+		  const struct timespec *base, int64_t ns)
+{
+	lldiv_t v;
+
+	v = lldiv(base->tv_nsec + ns, NSEC_PER_SEC);
+	if (v.rem < 0) {
+		--v.quot;
+		v.rem += NSEC_PER_SEC;
+	}
+
+	result->tv_sec = base->tv_sec + v.quot;
+	result->tv_nsec = v.rem;
+}
+
+static int64_t
+timespec_diff_to_cycles_floor(const struct timespec *a,
+			      const struct timespec *b,
+			      int64_t millihz)
+{
+	int64_t d;
+
+	d = (a->tv_sec - b->tv_sec) * NSEC_PER_SEC + a->tv_nsec - b->tv_nsec;
+	d *= millihz;
+
+	/* ns * mHz = pico-counts; round down to integer counts */
+	if (d < 0)
+		return (d - ONE_PER_PICO + 1) / ONE_PER_PICO;
+	else
+		return d / ONE_PER_PICO;
+}
+
+static void
+weston_output_predict_presentation(struct weston_output *output,
+				   const struct timespec *now,
+				   struct timespec *target_out,
+				   struct timespec *cutoff_out)
+{
+	int64_t refresh_nsec = ONE_PER_PICO / output->current_mode->refresh;
+	int64_t inc;
+
+	inc = timespec_diff_to_cycles_floor(now, &output->last_finish_time,
+					    output->current_mode->refresh);
+
+	if (inc < -1)
+		weston_log("warning in %s: inc = %" PRIi64
+			   ", did time jump backwards?\n", __func__, inc);
+
+	if (inc < 0)
+		inc = 0;
+
+	timespec_add_nsec(target_out, &output->last_finish_time,
+			  (inc + 1) * refresh_nsec);
+	timespec_add_nsec(cutoff_out, target_out, refresh_nsec / 2);
+}
+
+static int
+weston_output_process_surfaces(struct weston_output *output,
+			       struct wl_list *frame_cb_list,
+			       struct weston_timestamp *ptime)
+{
+	struct weston_compositor *compositor = output->compositor;
+	struct weston_view *view;
+	struct timespec now;
+	struct timespec target;
+	struct timespec cutoff;
+	int repaint_again = 0;
+	struct wl_list *head;
+	struct wl_list *prev;
+	struct wl_list *cur;
+
+	clock_gettime(compositor->presentation_clock, &now);
+	weston_output_predict_presentation(output, &now, &target, &cutoff);
+
+	/*
+	 * Hand-written wl_list_for_each_safe, where it is safe to remove
+	 * both the current item and any further item.
+	 * Unmapping a surface may remove multiple views.
+	 */
+	head = &compositor->view_list;
+	for (prev = head; cur = prev->next, cur != head;
+	     prev = (prev->next == cur) ? cur : prev) {
+		struct weston_surface *s;
+
+		view = wl_container_of(cur, view, link);
+		s = view->surface;
+
+		if (s->output != output)
+			continue;
+
+		/* Note: These operations are safe to do multiple times on the
+		 * same surface.
+		 */
+
+		/* May unmap the surface. */
+		if (weston_surface_queue_process(s, &target, &cutoff))
+			repaint_again = 1;
+
+		wl_list_insert_list(frame_cb_list, &s->frame_callback_list);
+		wl_list_init(&s->frame_callback_list);
+
+		weston_output_take_feedback_list(output, s);
+		wl_list_init(&s->feedback_list);
+
+		if (!s->presentation_time)
+			s->presentation_time = weston_timestamp_ref(ptime);
+	}
+
+	return repaint_again;
+}
+
 static int
 weston_output_repaint(struct weston_output *output)
 {
@@ -2037,6 +2401,7 @@ weston_output_repaint(struct weston_output *output)
 	struct weston_frame_callback *cb, *cnext;
 	struct wl_list frame_callback_list;
 	pixman_region32_t output_damage;
+	int again;
 	int r;
 
 	if (output->destroying)
@@ -2056,19 +2421,13 @@ weston_output_repaint(struct weston_output *output)
 		}
 	}
 
-	wl_list_init(&frame_callback_list);
-	wl_list_for_each(ev, &ec->view_list, link) {
-		/* Note: This operation is safe to do multiple times on the
-		 * same surface.
-		 */
-		if (ev->surface->output == output) {
-			wl_list_insert_list(&frame_callback_list,
-					    &ev->surface->frame_callback_list);
-			wl_list_init(&ev->surface->frame_callback_list);
+	assert(!output->presentation_time);
+	output->presentation_time = weston_timestamp_create();
 
-			weston_output_take_feedback_list(output, ev->surface);
-		}
-	}
+	wl_list_init(&frame_callback_list);
+	again = weston_output_process_surfaces(output,
+					       &frame_callback_list,
+					       output->presentation_time);
 
 	compositor_accumulate_damage(ec);
 
@@ -2086,6 +2445,12 @@ weston_output_repaint(struct weston_output *output)
 	pixman_region32_fini(&output_damage);
 
 	output->repaint_needed = 0;
+
+	/* XXX TODO even if we not repainting at all, we should still
+	 * once in a while process all queues just to discard updates. */
+
+	if (again)
+		weston_output_schedule_repaint(output);
 
 	weston_compositor_repick(ec);
 	wl_event_loop_dispatch(ec->input_loop, 0);
@@ -2129,6 +2494,12 @@ weston_output_finish_frame(struct weston_output *output,
 	TL_POINT("core_repaint_finished", TLP_OUTPUT(output),
 		 TLP_VBLANK(stamp), TLP_END);
 
+	if (output->presentation_time) {
+		output->presentation_time->stamp = *stamp;
+		weston_timestamp_unref(output->presentation_time);
+		output->presentation_time = NULL;
+	}
+
 	refresh_nsec = 1000000000000UL / output->current_mode->refresh;
 	weston_presentation_feedback_present_list(&output->feedback_list,
 						  output, refresh_nsec, stamp,
@@ -2136,6 +2507,7 @@ weston_output_finish_frame(struct weston_output *output,
 						  presented_flags);
 
 	output->frame_time = stamp->tv_sec * 1000 + stamp->tv_nsec / 1000000;
+	output->last_finish_time = *stamp;
 
 	if (output->repaint_needed &&
 	    compositor->state != WESTON_COMPOSITOR_SLEEPING &&
@@ -2391,8 +2763,24 @@ weston_surface_commit_state(struct weston_surface *surface,
 	surface->buffer_viewport = state->buffer_viewport;
 
 	/* wl_surface.attach */
-	if (state->newly_attached)
+	if (state->newly_attached) {
+		/* XXX:
+		 * Parent sets sync mode, tells subsurface to resize.
+		 * Subsurface does an immediate commit to push new size
+		 * ASAP and discard the queue, resumes queueing.
+		 * Parent takes so long, that queued updates start applying.
+		 * Without wl_viewport the window becomes inconsistent.
+		 * Parent commits, causes commit_from_cache, subsurface
+		 * content jumps backwards in time.
+		 * Solutions:
+		 * - If subsurface queues, it should not do immediate commits.
+		 * - If subsurface does immediate commit, it needs to wait
+		 * for frame callback before queueing again.
+		 */
+
+		weston_surface_discard_queue(surface);
 		weston_surface_attach(surface, state->buffer);
+	}
 	weston_surface_state_set_buffer(state, NULL);
 
 	if (state->newly_attached || state->buffer_viewport.changed) {
@@ -2471,6 +2859,11 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 {
 	struct weston_surface *surface = wl_resource_get_user_data(resource);
 	struct weston_subsurface *sub = weston_surface_to_subsurface(surface);
+
+	if (surface->pending.target_timestamp.tv_nsec != -1) {
+		weston_surface_queue_update(surface);
+		return;
+	}
 
 	if (sub) {
 		weston_subsurface_commit(sub);
@@ -2668,7 +3061,15 @@ weston_subsurface_commit_to_cache(struct weston_subsurface *sub)
 			      &surface->pending.damage);
 	pixman_region32_clear(&surface->pending.damage);
 
+	sub->cached.buffer_viewport.surface =
+		surface->pending.buffer_viewport.surface;
+
 	if (surface->pending.newly_attached) {
+		sub->cached.buffer_viewport.buffer =
+			surface->pending.buffer_viewport.buffer;
+
+		weston_surface_discard_queue(surface);
+
 		sub->cached.newly_attached = 1;
 		weston_surface_state_set_buffer(&sub->cached,
 						surface->pending.buffer);
@@ -4009,9 +4410,61 @@ err_calloc:
 	wl_client_post_no_memory(client);
 }
 
+static void
+presentation_queue(struct wl_client *client,
+		   struct wl_resource *presentation_resource,
+		   struct wl_resource *surface_resource,
+		   uint32_t tv_sec_hi,
+		   uint32_t tv_sec_lo,
+		   uint32_t tv_nsec,
+		   uint32_t flags)
+{
+	struct weston_surface *surface;
+	uint32_t bad_flags;
+
+	surface = wl_resource_get_user_data(surface_resource);
+
+	if (tv_nsec > 999999999) {
+		wl_resource_post_error(presentation_resource,
+			PRESENTATION_ERROR_INVALID_TIMESTAMP,
+			"presentation.queue: tv_nsec: %u out of range",
+			tv_nsec);
+		return;
+	}
+
+	bad_flags = flags & ~(PRESENTATION_QUEUE_NO_SKIP |
+			      PRESENTATION_QUEUE_NOT_BEFORE);
+	if (bad_flags) {
+		wl_resource_post_error(presentation_resource,
+			PRESENTATION_ERROR_INVALID_FLAG,
+			"presentation.queue: flags: bits %#x unknown",
+			bad_flags);
+		return;
+	}
+
+	surface->pending.target_timestamp.tv_sec =
+		((uint64_t)tv_sec_hi << 32) + tv_sec_lo;
+	surface->pending.target_timestamp.tv_nsec = tv_nsec;
+	surface->pending.queue_flags = flags;
+}
+
+static void
+presentation_discard_queue(struct wl_client *client,
+			   struct wl_resource *presentation_resource,
+			   struct wl_resource *surface_resource)
+{
+	struct weston_surface *surface;
+
+	surface = wl_resource_get_user_data(surface_resource);
+
+	weston_surface_discard_queue(surface);
+}
+
 static const struct presentation_interface presentation_implementation = {
 	presentation_destroy,
-	presentation_feedback
+	presentation_feedback,
+	presentation_queue,
+	presentation_discard_queue
 };
 
 static void
@@ -4022,7 +4475,7 @@ bind_presentation(struct wl_client *client,
 	struct wl_resource *resource;
 
 	resource = wl_resource_create(client, &presentation_interface,
-				      MIN(version, 1), id);
+				      MIN(version, 2), id);
 	if (resource == NULL) {
 		wl_client_post_no_memory(client);
 		return;
@@ -4140,7 +4593,7 @@ weston_compositor_init(struct weston_compositor *ec,
 			      ec, bind_scaler))
 		return -1;
 
-	if (!wl_global_create(ec->wl_display, &presentation_interface, 1,
+	if (!wl_global_create(ec->wl_display, &presentation_interface, 2,
 			      ec, bind_presentation))
 		return -1;
 

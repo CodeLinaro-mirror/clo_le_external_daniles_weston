@@ -175,6 +175,8 @@ enum dpms_enum {
 	WESTON_DPMS_OFF
 };
 
+struct weston_timestamp;
+
 struct weston_output {
 	uint32_t id;
 	char *name;
@@ -199,7 +201,9 @@ struct weston_output {
 	struct wl_signal destroy_signal;
 	int move_x, move_y;
 	uint32_t frame_time; /* presentation timestamp in milliseconds */
+	struct weston_timestamp *presentation_time; /* next presentation */
 	uint64_t msc;        /* media stream counter */
+	struct timespec last_finish_time;
 	int disable_planes;
 	int destroying;
 	struct wl_list feedback_list;
@@ -847,6 +851,10 @@ struct weston_surface_state {
 	/* wl_surface.set_scaling_factor */
 	/* wl_viewport.set */
 	struct weston_buffer_viewport buffer_viewport;
+
+	/* presentation.queue */
+	struct timespec target_timestamp;
+	uint32_t queue_flags;
 };
 
 struct weston_surface {
@@ -874,6 +882,12 @@ struct weston_surface {
 	 * Must be NULL, if 'link' is not in weston_compositor::surface_list.
 	 */
 	struct weston_output *output;
+
+	/*
+	 * Timestamp from presentation clock when the surface's current
+	 * contents were presented.
+	 */
+	struct weston_timestamp *presentation_time;
 
 	/*
 	 * A more complete representation of all outputs this surface is
@@ -923,6 +937,9 @@ struct weston_surface {
 	const char *role_name;
 
 	struct weston_timeline_object timeline;
+
+	/* committed presentation queue, in increasing timestamp order */
+	struct wl_list queue_list; /* weston_queued_update::queue_link */
 };
 
 struct weston_subsurface {

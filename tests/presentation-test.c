@@ -53,10 +53,10 @@ get_presentation(struct client *client)
 
 	assert(global_pres && "no presentation found");
 
-	assert(global_pres->version == 1);
+	assert(global_pres->version == 2);
 
 	pres = wl_registry_bind(client->wl_registry, global_pres->name,
-				&presentation_interface, 1);
+				&presentation_interface, 2);
 	assert(pres);
 
 	return pres;
