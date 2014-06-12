@@ -52,6 +52,7 @@
 #include "../shared/config-parser.h"
 #include "../shared/image-loader.h"
 #include "presentation_timing-server-protocol.h"
+#include "linux-dmabuf.h"
 
 #include <EGL/eglext.h>
 
@@ -1610,6 +1611,10 @@ x11_compositor_create(struct wl_display *display,
 				     WL_EVENT_READABLE,
 				     x11_compositor_handle_event, c);
 	wl_event_source_check(c->xcb_source);
+
+	/* XXX: check that dmabuf import is available in renderer */
+	if (linux_dmabuf_setup(&c->base) < 0)
+		weston_log("Error: initializing dmabuf support failed.\n");
 
 	return &c->base;
 
