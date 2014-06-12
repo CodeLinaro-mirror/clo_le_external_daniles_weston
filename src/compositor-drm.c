@@ -51,6 +51,7 @@
 #include "launcher-util.h"
 #include "vaapi-recorder.h"
 #include "presentation_timing-server-protocol.h"
+#include "linux-dmabuf.h"
 
 #include <EGL/eglext.h>
 
@@ -2911,6 +2912,10 @@ drm_compositor_create(struct wl_display *display,
 					    recorder_binding, ec);
 	weston_compositor_add_debug_binding(&ec->base, KEY_W,
 					    renderer_switch_binding, ec);
+
+	/* XXX: check that dmabuf import is available in renderer */
+	if (linux_dmabuf_setup(&ec->base) < 0)
+		weston_log("Error: initializing dmabuf support failed.\n");
 
 	return &ec->base;
 
