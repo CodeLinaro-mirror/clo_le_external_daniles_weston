@@ -162,6 +162,10 @@ struct gl_renderer {
 	struct wl_signal destroy_signal;
 };
 
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
 static inline struct gl_output_state *
 get_output_state(struct weston_output *output)
 {
@@ -1971,9 +1975,53 @@ static const EGLint gl_renderer_alpha_attribs[] = {
 	EGL_NONE
 };
 
+/* returns non-negative if the egl client extension is supported, otherwise
+ * if EGL_EXT_platform_base isn't even supported it returns non-negative
+ * anyway (we can fall back to e.g eglGetDisplay anyway). if platform_base
+ * is supported but our client extension isn't, returns negative. */
 static int
-gl_renderer_create(struct weston_compositor *ec, EGLNativeDisplayType display,
-	const EGLint *attribs, const EGLint *visual_id)
+gl_renderer_supports(struct weston_compositor *ec, const char *extension)
+{
+	static const char *extensions = NULL;
+
+	if (!extensions) {
+		extensions = (const char *) eglQueryString(
+			EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+		if (!extensions) {
+			weston_log("warning: no EGL_EXT_client_extensions "
+			           "support; will fall back to "
+			           "eglGetDisplay.\n");
+			return 1;
+		}
+
+		log_extensions("EGL client extensions",
+			       extensions);
+
+#ifdef EGL_EXT_platform_base
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+#endif
+	}
+
+	if (strstr(extensions, extension))
+		return 1;
+
+	if (strstr(extensions, "EGL_EXT_platform_base")) {
+		weston_log("warning: no %s support but EGL_EXT_platform_base is supported.",
+			   extension);
+		return -1;
+	} else {
+		weston_log("warning: no EGL_EXT_platform_base support; "
+			   "will fall back to eglGetDisplay.\n");
+		return 1;
+	}
+}
+
+static int
+gl_renderer_create(struct weston_compositor *ec, EGLenum platform,
+	void *native_window, const EGLint *attribs,
+	const EGLint *visual_id)
 {
 	struct gl_renderer *gr;
 	EGLint major, minor;
@@ -1989,7 +2037,14 @@ gl_renderer_create(struct weston_compositor *ec, EGLNativeDisplayType display,
 	gr->base.surface_set_color = gl_renderer_surface_set_color;
 	gr->base.destroy = gl_renderer_destroy;
 
-	gr->egl_display = eglGetDisplay(display);
+	if (get_platform_display && platform) {
+		gr->egl_display =
+			get_platform_display(platform, native_window,
+					     NULL);
+	} else {
+		gr->egl_display = eglGetDisplay(native_window);
+	}
+
 	if (gr->egl_display == EGL_NO_DISPLAY) {
 		weston_log("failed to create display\n");
 		goto err_egl;
@@ -2200,6 +2255,7 @@ WL_EXPORT struct gl_renderer_interface gl_renderer_interface = {
 	.opaque_attribs = gl_renderer_opaque_attribs,
 	.alpha_attribs = gl_renderer_alpha_attribs,
 
+	.supports = gl_renderer_supports,
 	.create = gl_renderer_create,
 	.display = gl_renderer_display,
 	.output_create = gl_renderer_output_create,
