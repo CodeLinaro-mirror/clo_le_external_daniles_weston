@@ -122,6 +122,9 @@
 
     <request name="create_buffer">
       <description summary="create a dmabuf-based wl_buffer">
+        The result of the operation will be returned via the provided
+        zlinux_dmabuf_create_feedback object.
+
         The dmabuf_batch object must be destroyed immediately after
         after this request.
 
@@ -132,8 +135,7 @@
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
       <arg name="format" type="uint" summary="from format enum"/>
-      <arg name="buffer_id" type="new_id" interface="wl_buffer"
-           summary="the new wl_buffer"/>
+      <arg name="feedback" type="new_id" interface="zlinux_dmabuf_create_feedback"/>
     </request>
 
     <event name="format">
@@ -146,6 +148,35 @@
       <arg name="format" type="uint" summary="from format enum"/>
     </event>
 
+  </interface>
+
+  <interface name="zlinux_dmabuf_create_feedback" version="1">
+    <description summary="feedback for buffer creation">
+      This interface is used to keep track of a buffer creation
+      operation.
+    </description>
+
+    <event name="create_successful">
+      <description summary="buffer creation succeeded">
+        This event indicates that the attempted buffer creation was
+        successful. It contains the id of the wl_buffer wrapping
+        the dmabuf.
+
+        Upon receiving this event, the client should destroy the
+        zlinux_dmabuf_create_feedback object.
+      </description>
+      <arg name="buffer_id" type="new_id" interface="wl_buffer"/>
+    </event>
+    <event name="create_failed">
+      <description summary="buffer creation failed">
+        This event indicates that the attempted buffer creation was
+        has failed. It usually means that one of the dmabuf constraints
+        has not been fulfilled.
+
+        Upon receiving this event, the client should destroy the
+        zlinux_dmabuf_create_feedback object.
+      </description>
+    </event>
   </interface>
 
   <interface name="dmabuf_batch" version="1">

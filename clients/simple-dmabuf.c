@@ -55,6 +55,7 @@ struct display {
 
 struct buffer {
 	struct wl_buffer *buffer;
+	struct zlinux_dmabuf_create_feedback *feedback;
 	int busy;
 
 	int drm_fd;
@@ -183,6 +184,37 @@ unmap_bo(struct buffer *my_buf)
 	drm_intel_gem_bo_unmap_gtt(my_buf->bo);
 }
 
+static void
+create_buffer_succeeded(void *data,
+			struct zlinux_dmabuf_create_feedback *feedback,
+			struct wl_buffer *new_buffer)
+{
+	struct buffer *buffer = data;
+
+	buffer->buffer = new_buffer;
+	wl_buffer_add_listener(buffer->buffer, &buffer_listener, buffer);
+
+	zlinux_dmabuf_create_feedback_destroy(buffer->feedback);
+	buffer->feedback = NULL;
+}
+
+static void
+create_buffer_failed(void *data,
+		     struct zlinux_dmabuf_create_feedback *feedback)
+{
+	struct buffer *buffer = data;
+
+	buffer->buffer = NULL;
+
+	zlinux_dmabuf_create_feedback_destroy(buffer->feedback);
+	buffer->feedback = NULL;
+}
+
+static const struct zlinux_dmabuf_create_feedback_listener feedback_listener = {
+	create_buffer_succeeded,
+	create_buffer_failed
+};
+
 static int
 create_dmabuf_buffer(struct display *display, struct buffer *buffer,
 		     int width, int height)
@@ -225,12 +257,17 @@ create_dmabuf_buffer(struct display *display, struct buffer *buffer,
 
 	batch = zlinux_dmabuf_create_batch(display->dmabuf);
 	dmabuf_batch_add(batch, buffer->dmabuf_fd, 0, buffer->stride, 0, 0, 0, 0);
-	buffer->buffer = zlinux_dmabuf_create_buffer(display->dmabuf, batch,
-						     buffer->width, buffer->height,
-						     ZLINUX_DMABUF_FORMAT_XRGB8888);
+	buffer->feedback = zlinux_dmabuf_create_buffer(display->dmabuf, batch,
+						       buffer->width, buffer->height,
+						       ZLINUX_DMABUF_FORMAT_XRGB8888);
 	dmabuf_batch_destroy(batch);
 
-	wl_buffer_add_listener(buffer->buffer, &buffer_listener, buffer);
+	zlinux_dmabuf_create_feedback_add_listener(buffer->feedback,
+						   &feedback_listener, buffer);
+	wl_display_roundtrip(display->display);
+	if (buffer->buffer == NULL) {
+		goto error2;
+	}
 
 	return 1;
 

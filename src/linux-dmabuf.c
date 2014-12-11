@@ -196,10 +196,11 @@ linux_dmabuf_create_buffer(struct wl_client *client,
 			   int32_t width,
 			   int32_t height,
 			   uint32_t format,
-			   uint32_t buffer_id)
+			   uint32_t feedback_id)
 {
 	struct dmabuf_batch *batch = wl_resource_get_user_data(batch_resource);
 	struct linux_dmabuf_buffer *buffer;
+	struct wl_resource *feedback;
 	struct dmabuf_item *it;
 	int plane;
 
@@ -212,6 +213,9 @@ linux_dmabuf_create_buffer(struct wl_client *client,
 	buffer->width = width;
 	buffer->height = height;
 	buffer->format = format;
+	feedback = wl_resource_create(client,
+				      &zlinux_dmabuf_create_feedback_interface,
+				      1, feedback_id);
 
 	plane = 0;
 	wl_array_for_each(it, &batch->bufs) {
@@ -244,7 +248,7 @@ linux_dmabuf_create_buffer(struct wl_client *client,
 		goto err_close;
 
 	buffer->resource = wl_resource_create(client, &wl_buffer_interface,
-					      1, buffer_id);
+					      1, 0);
 	if (!buffer->resource) {
 		wl_resource_post_no_memory(linux_dmabuf_resource);
 		goto err_close;
@@ -254,9 +258,14 @@ linux_dmabuf_create_buffer(struct wl_client *client,
 				       &linux_dmabuf_buffer_implementation,
 				       buffer, destroy_linux_dmabuf_buffer);
 
+	zlinux_dmabuf_create_feedback_send_create_successful(feedback,
+							     buffer->resource);
+	wl_resource_destroy(feedback);
 	return;
 
 err_close:
+	zlinux_dmabuf_create_feedback_send_create_failed(feedback);
+	wl_resource_destroy(feedback);
 	linux_dmabuf_buffer_close(buffer);
 	free(buffer);
 }
