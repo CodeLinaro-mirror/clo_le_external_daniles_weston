@@ -38,6 +38,11 @@
 #include <wayland-egl.h>
 #include <GLES2/gl2.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
+
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
 
 #include "window.h"
 
@@ -189,6 +194,10 @@ egl_print_config_info(struct egl_state *egl)
 		printf(" unknown\n");
 }
 
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
 static struct egl_state *
 egl_state_create(struct wl_display *display)
 {
@@ -212,10 +221,33 @@ egl_state_create(struct wl_display *display)
 	EGLint major, minor, n;
 	EGLBoolean ret;
 
+#ifdef EGL_EXT_platform_base
+	const char *extensions;
+
+	extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+	if (extensions &&
+	    (strstr(extensions, "EGL_KHR_platform_wayland") ||
+	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+	} else {
+		get_platform_display = NULL;
+	}
+#endif
+
 	egl = calloc(1, sizeof *egl);
 	assert(egl);
 
-	egl->dpy = eglGetDisplay(display);
+#ifdef EGL_EXT_platform_base
+	if (get_platform_display) {
+		egl->dpy = get_platform_display(EGL_PLATFORM_WAYLAND_KHR,
+						display, NULL);
+	} else
+#endif
+	{
+		egl->dpy = eglGetDisplay(display);
+	}
 	assert(egl->dpy);
 
 	ret = eglInitialize(egl->dpy, &major, &minor);

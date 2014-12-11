@@ -25,6 +25,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <wayland-egl.h>
 #include <GLES2/gl2.h>
 
@@ -40,6 +41,14 @@ struct test_data {
 	EGLConfig egl_conf;
 	EGLSurface egl_surface;
 };
+
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
 
 static int
 init_egl(struct test_data *test_data)
@@ -66,8 +75,32 @@ init_egl(struct test_data *test_data)
 	EGLint major, minor, n;
 	EGLBoolean ret;
 
-	test_data->egl_dpy = eglGetDisplay((EGLNativeDisplayType)
-					   test_data->client->wl_display);
+#ifdef EGL_EXT_platform_base
+	const char *extensions;
+
+	extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+	if (extensions &&
+	    (strstr(extensions, "EGL_KHR_platform_wayland") ||
+	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+	} else {
+		get_platform_display = NULL;
+	}
+
+	if (get_platform_display) {
+		test_data->egl_dpy =
+			get_platform_display(EGL_PLATFORM_WAYLAND_KHR,
+					     test_data->client->wl_display,
+					     NULL);
+	} else
+#endif
+	{
+		test_data->egl_dpy = eglGetDisplay((EGLNativeDisplayType)
+						   test_data->client->wl_display);
+	}
+
 	if (!test_data->egl_dpy)
 		fail("eglGetDisplay");
 

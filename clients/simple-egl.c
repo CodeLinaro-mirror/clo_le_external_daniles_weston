@@ -56,6 +56,10 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC)(EGLDisplay 
 #define EGL_BUFFER_AGE_EXT			0x313D
 #endif
 
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
+
 struct window;
 struct seat;
 
@@ -125,6 +129,10 @@ static const char *frag_shader_text =
 
 static int running = 1;
 
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
 static void
 init_egl(struct display *display, struct window *window)
 {
@@ -151,7 +159,27 @@ init_egl(struct display *display, struct window *window)
 	if (window->opaque || window->buffer_size == 16)
 		config_attribs[9] = 0;
 
-	display->egl.dpy = eglGetDisplay(display->display);
+#ifdef EGL_EXT_platform_base
+	extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+	if (extensions &&
+	    (strstr(extensions, "EGL_KHR_platform_wayland") ||
+	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+	} else {
+		get_platform_display = NULL;
+	}
+
+	if (get_platform_display) {
+		display->egl.dpy =
+			get_platform_display(EGL_PLATFORM_WAYLAND_KHR,
+			                     display->display, NULL);
+	} else
+#endif
+	{
+		display->egl.dpy = eglGetDisplay(display->display);
+	}
 	assert(display->egl.dpy);
 
 	ret = eglInitialize(display->egl.dpy, &major, &minor);

@@ -31,6 +31,11 @@
 
 #include <GLES2/gl2.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
+
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
 
 struct window;
 struct seat;
@@ -238,6 +243,10 @@ static const struct wl_registry_listener registry_listener = {
 	registry_handle_global_remove
 };
 
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
 static struct nested_client *
 nested_client_create(void)
 {
@@ -261,6 +270,10 @@ nested_client_create(void)
 
 	struct nested_client *client;
 
+#ifdef EGL_EXT_platform_base
+	const char *extensions;
+#endif
+
 	client = malloc(sizeof *client);
 	if (client == NULL)
 		return NULL;
@@ -277,7 +290,29 @@ nested_client_create(void)
 	/* get globals */
 	wl_display_roundtrip(client->display);
 
-	client->egl_display = eglGetDisplay(client->display);
+#ifdef EGL_EXT_platform_base
+	extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+	if (extensions &&
+	    (strstr(extensions, "EGL_KHR_platform_wayland") ||
+	     strstr(extensions, "EGL_EXT_platform_wayland")) {
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+	} else {
+		get_platform_display = NULL;
+	}
+
+	if (get_platform_display) {
+		client->egl_display =
+			get_platform_display(EGL_PLATFORM_WAYLAND_KHR,
+					     client->display,
+					     NULL);
+	} else
+#endif
+	{
+		client->egl_display = eglGetDisplay(client->display);
+	}
+
 	if (client->egl_display == NULL)
 		return NULL;
 

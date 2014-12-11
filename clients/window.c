@@ -76,6 +76,10 @@ typedef void *EGLContext;
 #include "ivi-application-client-protocol.h"
 #define IVI_SURFACE_ID 9000
 
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
+
 struct shm_pool;
 
 struct global {
@@ -5348,6 +5352,11 @@ static const struct wl_registry_listener registry_listener = {
 };
 
 #ifdef HAVE_CAIRO_EGL
+
+#ifdef EGL_EXT_platform_base
+static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+#endif
+
 static int
 init_egl(struct display *d)
 {
@@ -5382,7 +5391,29 @@ init_egl(struct display *d)
 	EGLint api = EGL_OPENGL_API;
 #endif
 
-	d->dpy = eglGetDisplay(d->display);
+#ifdef EGL_EXT_platform_base
+	const char *extensions;
+
+	extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+
+	if (extensions &&
+	    (strstr(extensions, "EGL_KHR_platform_wayland") ||
+	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
+		get_platform_display =
+			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+	} else {
+		get_platform_display = NULL;
+	}
+
+	if (get_platform_display) {
+		d->dpy = get_platform_display(EGL_PLATFORM_WAYLAND_KHR,
+					      d->display, NULL);
+	} else
+#endif
+	{
+		d->dpy = eglGetDisplay(d->display);
+	}
+
 	if (!eglInitialize(d->dpy, &major, &minor)) {
 		fprintf(stderr, "failed to initialize EGL\n");
 		return -1;
