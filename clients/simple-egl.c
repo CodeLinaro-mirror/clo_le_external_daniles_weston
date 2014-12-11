@@ -131,6 +131,7 @@ static int running = 1;
 
 #ifdef EGL_EXT_platform_base
 static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+static PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC create_platform_window = NULL;
 #endif
 
 static void
@@ -167,8 +168,11 @@ init_egl(struct display *display, struct window *window)
 	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
 		get_platform_display =
 			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+		create_platform_window =
+			(void *) eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
 	} else {
 		get_platform_display = NULL;
+		create_platform_window = NULL;
 	}
 
 	if (get_platform_display) {
@@ -409,10 +413,17 @@ create_surface(struct window *window)
 		wl_egl_window_create(window->surface,
 				     window->geometry.width,
 				     window->geometry.height);
-	window->egl_surface =
-		eglCreateWindowSurface(display->egl.dpy,
-				       display->egl.conf,
-				       window->native, NULL);
+	if (create_platform_window) {
+		window->egl_surface =
+			create_platform_window(display->egl.dpy,
+					       display->egl.conf,
+					       window->native, NULL);
+	} else {
+		window->egl_surface =
+			eglCreateWindowSurface(display->egl.dpy,
+					       display->egl.conf,
+					       window->native, NULL);
+	}
 
 	if (display->shell) {
 		create_xdg_surface(window, display);

@@ -44,6 +44,7 @@ struct test_data {
 
 #ifdef EGL_EXT_platform_base
 static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+static PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC create_platform_window = NULL;
 #endif
 
 #ifndef EGL_PLATFORM_WAYLAND_KHR
@@ -85,8 +86,11 @@ init_egl(struct test_data *test_data)
 	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
 		get_platform_display =
 			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+		create_platform_window =
+			(void *) eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
 	} else {
 		get_platform_display = NULL;
+		create_platform_window = NULL;
 	}
 
 	if (get_platform_display) {
@@ -124,11 +128,19 @@ init_egl(struct test_data *test_data)
 		wl_egl_window_create(surface->wl_surface,
 				     surface->width,
 				     surface->height);
-	test_data->egl_surface =
-		eglCreateWindowSurface(test_data->egl_dpy,
-				       test_data->egl_conf,
-				       (EGLNativeWindowType) native_window,
-				       NULL);
+
+	if (create_platform_window) {
+		test_data->egl_surface =
+			create_platform_window(test_data->egl_dpy,
+					       test_data->egl_conf,
+					       (void *) native_window, NULL);
+	} else {
+		test_data->egl_surface =
+			eglCreateWindowSurface(test_data->egl_dpy,
+					       test_data->egl_conf,
+					       (EGLNativeWindowType) native_window,
+					       NULL);
+	}
 
 	ret = eglMakeCurrent(test_data->egl_dpy, test_data->egl_surface,
 			     test_data->egl_surface, test_data->egl_ctx);

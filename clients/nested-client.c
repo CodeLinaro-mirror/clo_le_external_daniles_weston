@@ -245,6 +245,7 @@ static const struct wl_registry_listener registry_listener = {
 
 #ifdef EGL_EXT_platform_base
 static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+static PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC create_platform_window = NULL;
 #endif
 
 static struct nested_client *
@@ -298,8 +299,11 @@ nested_client_create(void)
 	     strstr(extensions, "EGL_EXT_platform_wayland")) {
 		get_platform_display =
 			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+		create_platform_window =
+			(void *) eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
 	} else {
 		get_platform_display = NULL;
+		create_platform_window = NULL;
 	}
 
 	if (get_platform_display) {
@@ -340,10 +344,17 @@ nested_client_create(void)
 	client->native = wl_egl_window_create(client->surface,
 					      client->width, client->height);
 
-	client->egl_surface =
-		eglCreateWindowSurface(client->egl_display,
-				       client->egl_config,
-				       client->native, NULL);
+	if (create_platform_window) {
+		client->egl_surface =
+			create_platform_window(client->egl_display,
+					       client->egl_config,
+					       client->native, NULL);
+	} else {
+		client->egl_surface =
+			eglCreateWindowSurface(client->egl_display,
+					       client->egl_config,
+					       client->native, NULL);
+	}
 
 	eglMakeCurrent(client->egl_display, client->egl_surface,
 		       client->egl_surface, client->egl_context);

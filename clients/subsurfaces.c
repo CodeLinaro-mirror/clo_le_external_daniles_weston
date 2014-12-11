@@ -196,6 +196,7 @@ egl_print_config_info(struct egl_state *egl)
 
 #ifdef EGL_EXT_platform_base
 static PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display = NULL;
+static PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC create_platform_window = NULL;
 #endif
 
 static struct egl_state *
@@ -231,8 +232,11 @@ egl_state_create(struct wl_display *display)
 	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
 		get_platform_display =
 			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+		create_platform_window =
+			(void *) eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
 	} else {
 		get_platform_display = NULL;
+		create_platform_window = NULL;
 	}
 #endif
 
@@ -452,9 +456,18 @@ triangle_create_egl_surface(struct triangle *tri, int width, int height)
 
 	tri->wl_surface = widget_get_wl_surface(tri->widget);
 	tri->egl_window = wl_egl_window_create(tri->wl_surface, width, height);
-	tri->egl_surface = eglCreateWindowSurface(tri->egl->dpy,
-						  tri->egl->conf,
-						  tri->egl_window, NULL);
+
+	if (create_platform_window) {
+		tri->egl_surface =
+			create_platform_window(tri->egl->dpy,
+					       tri->egl->conf,
+					       tri->egl_window, NULL);
+	} else {
+		tri->egl_surface =
+			eglCreateWindowSurface(tri->egl->dpy,
+					       tri->egl->conf,
+					       tri->egl_window, NULL);
+	}
 
 	ret = eglMakeCurrent(tri->egl->dpy, tri->egl_surface,
 			     tri->egl_surface, tri->egl->ctx);

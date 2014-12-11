@@ -643,10 +643,17 @@ egl_window_surface_create(struct display *display,
 						   rectangle->width,
 						   rectangle->height);
 
-	surface->egl_surface = eglCreateWindowSurface(display->dpy,
-						      display->argb_config,
-						      surface->egl_window,
-						      NULL);
+	if (create_platform_window) {
+		surface->egl_surface =
+			create_platform_window(display->dpy,
+					       display->argb_config,
+					       surface->egl_window, NULL);
+	} else {
+		surface->egl_surface =
+			eglCreateWindowSurface(display->dpy,
+					       display->argb_config,
+					       surface->egl_window, NULL);
+	}
 
 	surface->cairo_surface =
 		cairo_gl_surface_create_for_egl(display->argb_device,
@@ -5401,8 +5408,11 @@ init_egl(struct display *d)
 	     strstr(extensions, "EGL_EXT_platform_wayland"))) {
 		get_platform_display =
 			(void *) eglGetProcAddress("eglGetPlatformDisplayEXT");
+		create_platform_window =
+			(void *) eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
 	} else {
 		get_platform_display = NULL;
+		create_platform_window = NULL;
 	}
 
 	if (get_platform_display) {
