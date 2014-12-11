@@ -62,7 +62,7 @@ struct gl_renderer_interface {
 	EGLDisplay (*display)(struct weston_compositor *ec);
 
 	int (*output_create)(struct weston_output *output,
-			     EGLNativeWindowType window,
+			     void *native_window,
 			     const EGLint *attribs,
 			     const EGLint *visual_id);
 

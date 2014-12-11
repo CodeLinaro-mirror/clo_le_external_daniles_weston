@@ -896,8 +896,17 @@ x11_compositor_create_output(struct x11_compositor *c, int x, int y,
 			return NULL;
 		}
 	} else {
-		ret = gl_renderer->output_create(&output->base,
-						 (EGLNativeWindowType) output->window,
+		/* eglCreatePlatformWindowSurfaceEXT takes a Window*
+		 * but eglCreateWindowSurface takes a Window, so we need to
+		 * check which one to give. */
+#ifdef EGL_EXT_platform_x11
+		Window xid = (Window) output->window;
+		void *native_window = &xid;
+#else
+		void *native_window = (void *) output->window;
+#endif
+
+		ret = gl_renderer->output_create(&output->base, native_window,
 						 gl_renderer->opaque_attribs,
 						 NULL);
 		if (ret < 0)
