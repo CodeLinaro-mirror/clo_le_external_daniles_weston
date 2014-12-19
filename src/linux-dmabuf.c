@@ -23,22 +23,63 @@
 #include "config.h"
 
 #include <unistd.h>
+#include <stdlib.h>
+#include <sys/param.h>
 
 #include "compositor.h"
 #include "linux-dmabuf.h"
 #include "linux-dmabuf-server-protocol.h"
 
+/* A dmabuf_item represents one logical buffer (i.e. will become one
+ * wl_buffer), and is part of a batch-creation request. */
 struct dmabuf_item {
-	int fd;
+	struct wl_resource *resource;
+	int width;
+	int height;
+	uint32_t format;
 	int n_planes;
-	int32_t offset[3];
-	int32_t stride[3];
+	int fds[MAX_DMABUF_PLANES];
+	int32_t offsets[MAX_DMABUF_PLANES];
+	uint32_t strides[MAX_DMABUF_PLANES];
 };
 
+/* A batch represents a collection of logical buffers grouped into one
+ * creation request. */
 struct dmabuf_batch {
 	struct wl_resource *resource;
-	int n_bufs;
 	struct wl_array bufs; /* struct dmabuf_item */
+};
+
+static void
+dmabuf_item_add_plane(struct wl_client *client, struct wl_resource *resource,
+		      int32_t plane, int32_t fd, int32_t offset,
+		      uint32_t stride)
+{
+	struct dmabuf_item *buf = wl_resource_get_user_data(resource);
+
+	if (plane >= MAX_DMABUF_PLANES) {
+		wl_resource_post_error(resource,
+			ZLINUX_DMABUF_ERROR_FORMAT_DMABUFS_MISMATCH,
+			"invalid plane id %d", plane);
+		return;
+	}
+
+	if (buf->fds[plane] >= 0) {
+		wl_resource_post_error(resource,
+			ZLINUX_DMABUF_ERROR_FORMAT_DMABUFS_MISMATCH,
+			"duplicate fd for plane %d", plane);
+		return;
+	}
+
+	buf->fds[plane] = fd;
+	buf->offsets[plane] = offset;
+	buf->strides[plane] = stride;
+	buf->n_planes = MAX(buf->n_planes, plane + 1);
+}
+
+static const struct zlinux_dmabuf_buffer_create_interface
+                    dmabuf_item_implementation = {
+	dmabuf_item_add_plane
 };
 
 static void
@@ -46,11 +87,16 @@ destroy_dmabuf_batch(struct wl_resource *dmabuf_batch_resource)
 {
 	struct dmabuf_batch *batch;
 	struct dmabuf_item *buf;
+	int plane;
 
 	batch = wl_resource_get_user_data(dmabuf_batch_resource);
 
-	wl_array_for_each(buf, &batch->bufs)
-		close(buf->fd);
+	wl_array_for_each(buf, &batch->bufs) {
+		for (plane = 0; plane < buf->n_planes; plane++)
+			close(buf->fds[plane]);
+		if (buf->resource)
+			wl_resource_destroy(buf->resource);
+	}
 	wl_array_release(&batch->bufs);
 
 	free(batch);
@@ -63,18 +109,13 @@ dmabuf_batch_destroy(struct wl_client *client, struct wl_resource *resource)
 }
 
 static void
-dmabuf_batch_add(struct wl_client *client,
-		 struct wl_resource *resource,
-		 int32_t name,
-		 int32_t offset0,
-		 int32_t stride0,
-		 int32_t offset1,
-		 int32_t stride1,
-		 int32_t offset2,
-		 int32_t stride2)
+dmabuf_batch_add_buffer(struct wl_client *client, struct wl_resource *resource,
+                        uint32_t item_id, int32_t width, int32_t height,
+                        uint32_t format)
 {
 	struct dmabuf_batch *batch = wl_resource_get_user_data(resource);
 	struct dmabuf_item *buf;
+	int plane;
 
 	buf = wl_array_add(&batch->bufs, sizeof *buf);
 	if (!buf) {
@@ -82,79 +123,37 @@ dmabuf_batch_add(struct wl_client *client,
 		return;
 	}
 
-	buf->fd = name;
-	buf->n_planes = 1;
-	buf->offset[0] = offset0;
-	buf->stride[0] = stride0;
-
-	if (offset1 && stride1) {
-		buf->offset[buf->n_planes] = offset1;
-		buf->stride[buf->n_planes] = stride1;
-		buf->n_planes++;
+	buf->n_planes = 0;
+	buf->width = width;
+	buf->height = height;
+	buf->format = format;
+	for (plane = 0; plane < MAX_DMABUF_PLANES; plane++) {
+		buf->fds[plane] = -1;
+		buf->offsets[plane] = 0;
+		buf->strides[plane] = 0;
 	}
 
-	if (offset2 && stride2) {
-		buf->offset[buf->n_planes] = offset2;
-		buf->stride[buf->n_planes] = stride2;
-		buf->n_planes++;
+	buf->resource = wl_resource_create(client,
+	                                   &zlinux_dmabuf_buffer_create_interface,
+	                                   1, item_id);
+	if (!buf->resource) {
+		wl_client_post_no_memory(client);
+		return;
 	}
-}
-
-static const struct dmabuf_batch_interface dmabuf_batch_implementation = {
-	dmabuf_batch_destroy,
-	dmabuf_batch_add
-};
-
-static void
-linux_dmabuf_destroy(struct wl_client *client, struct wl_resource *resource)
-{
-	wl_resource_destroy(resource);
-}
-
-static void
-linux_dmabuf_create_batch(struct wl_client *client,
-			  struct wl_resource *linux_dmabuf_resource,
-			  uint32_t batch_id)
-{
-	struct dmabuf_batch *batch;
-	uint32_t version = wl_resource_get_version(linux_dmabuf_resource);
-
-	batch = zalloc(sizeof *batch);
-	if (!batch)
-		goto err_out;
-
-	batch->resource = wl_resource_create(client, &dmabuf_batch_interface,
-					     version, batch_id);
-	if (!batch->resource)
-		goto err_dealloc;
-
-	wl_resource_set_implementation(batch->resource,
-				       &dmabuf_batch_implementation,
-				       batch, destroy_dmabuf_batch);
-
-	batch->n_bufs = 0;
-	wl_array_init(&batch->bufs);
-
-	return;
-
-err_dealloc:
-	free(batch);
-
-err_out:
-	wl_resource_post_no_memory(linux_dmabuf_resource);
+	wl_resource_set_implementation(buf->resource,
+	                               &dmabuf_item_implementation,
+	                               buf,
+	                               NULL);
 }
 
 static void
 linux_dmabuf_buffer_close(struct linux_dmabuf_buffer *buffer)
 {
 	int i;
-	int last = -1;
 
 	for (i = MAX_DMABUF_PLANES - 1; i >= 0; i--) {
-		if (last != buffer->dmabuf_fd[i]) {
-			last = buffer->dmabuf_fd[i];
-			close(last);
-		}
+		if (buffer->dmabuf_fd[i] >= 0)
+			close(buffer->dmabuf_fd[i]);
 		buffer->dmabuf_fd[i] = -1;
 	}
 }
@@ -181,8 +180,7 @@ static const struct wl_buffer_interface linux_dmabuf_buffer_implementation = {
 };
 
 static int
-is_linux_dmabuf_supported(struct wl_resource *linux_dmabuf_resource,
-			  struct linux_dmabuf_buffer *buffer)
+is_linux_dmabuf_supported(struct linux_dmabuf_buffer *buffer)
 {
 	/* XXX: todo */
 	/* XXX: verify from the renderer, that this is ok */
@@ -190,84 +188,137 @@ is_linux_dmabuf_supported(struct wl_resource *linux_dmabuf_resource,
 }
 
 static void
-linux_dmabuf_create_buffer(struct wl_client *client,
-			   struct wl_resource *linux_dmabuf_resource,
-			   struct wl_resource *batch_resource,
-			   int32_t width,
-			   int32_t height,
-			   uint32_t format,
-			   uint32_t feedback_id)
+item_do_create(struct wl_client *client, struct dmabuf_item *item)
 {
-	struct dmabuf_batch *batch = wl_resource_get_user_data(batch_resource);
-	struct linux_dmabuf_buffer *buffer;
-	struct wl_resource *feedback;
-	struct dmabuf_item *it;
+	struct linux_dmabuf_buffer *buffer = NULL;
 	int plane;
+
+	for (plane = 0; plane < item->n_planes; plane++) {
+		if (item->fds[plane] == -1 || item->offsets[plane] < 0 ||
+		    item->strides[plane] == 0) {
+    			wl_resource_post_error(item->resource,
+				ZLINUX_DMABUF_ERROR_FORMAT_DMABUFS_MISMATCH,
+				"invalid fd (%d), stride (%d) or offset (%u) "
+				"for plane %d",
+				item->fds[plane],
+				item->strides[plane],
+				item->offsets[plane],
+				plane);
+			goto failed;
+		}
+	}
 
 	buffer = zalloc(sizeof *buffer);
 	if (!buffer) {
-		wl_resource_post_no_memory(linux_dmabuf_resource);
+		wl_resource_post_no_memory(item->resource);
 		return;
 	}
 
-	buffer->width = width;
-	buffer->height = height;
-	buffer->format = format;
-	feedback = wl_resource_create(client,
-				      &zlinux_dmabuf_create_feedback_interface,
-				      1, feedback_id);
+	buffer->width = item->width;
+	buffer->height = item->height;
+	buffer->format = item->format;
+	buffer->n_planes = item->n_planes;
 
-	plane = 0;
-	wl_array_for_each(it, &batch->bufs) {
-		int i;
-
-		for (i = 0; i < it->n_planes; i++) {
-			if (plane < MAX_DMABUF_PLANES) {
-				buffer->dmabuf_fd[plane] = it->fd;
-				buffer->offset[plane] = it->offset[i];
-				buffer->stride[plane] = it->stride[i];
-			}
-			plane++;
-		}
-
-		it->fd = -1;
+	for (plane = 0; plane < item->n_planes; plane++) {
+		buffer->dmabuf_fd[plane] = item->fds[plane];
+		item->fds[plane] = -1;
+		buffer->offset[plane] = item->offsets[plane];
+		buffer->stride[plane] = item->strides[plane];
 	}
-	buffer->n_planes = plane;
 
 	for (; plane < MAX_DMABUF_PLANES; plane++)
 		buffer->dmabuf_fd[plane] = -1;
 
-	if (buffer->n_planes >= MAX_DMABUF_PLANES) {
-		wl_resource_post_error(linux_dmabuf_resource,
-			ZLINUX_DMABUF_ERROR_FORMAT_DMABUFS_MISMATCH,
-			"too many dmabuf planes in total");
-		goto err_close;
-	}
-
-	if (!is_linux_dmabuf_supported(linux_dmabuf_resource, buffer))
-		goto err_close;
+	if (!is_linux_dmabuf_supported(buffer))
+		goto failed;
 
 	buffer->resource = wl_resource_create(client, &wl_buffer_interface,
 					      1, 0);
 	if (!buffer->resource) {
-		wl_resource_post_no_memory(linux_dmabuf_resource);
-		goto err_close;
+		wl_resource_post_no_memory(item->resource);
+		goto failed;
 	}
 
 	wl_resource_set_implementation(buffer->resource,
 				       &linux_dmabuf_buffer_implementation,
 				       buffer, destroy_linux_dmabuf_buffer);
 
-	zlinux_dmabuf_create_feedback_send_create_successful(feedback,
-							     buffer->resource);
-	wl_resource_destroy(feedback);
+	zlinux_dmabuf_buffer_create_send_succeeded(item->resource,
+	                                           buffer->resource);
+	wl_resource_destroy(item->resource);
+	item->resource = NULL;
 	return;
 
-err_close:
-	zlinux_dmabuf_create_feedback_send_create_failed(feedback);
-	wl_resource_destroy(feedback);
-	linux_dmabuf_buffer_close(buffer);
+failed:
+	zlinux_dmabuf_buffer_create_send_failed(item->resource);
+	wl_resource_destroy(item->resource);
+	item->resource = NULL;
+
+	if (buffer)
+		linux_dmabuf_buffer_close(buffer);
 	free(buffer);
+
+	for (plane = 0; plane < MAX_DMABUF_PLANES; plane++) {
+		if (item->fds[plane] >= 0)
+			close(item->fds[plane]);
+	}
+}
+
+static void
+dmabuf_batch_create(struct wl_client *client, struct wl_resource *resource)
+{
+	struct dmabuf_batch *batch = wl_resource_get_user_data(resource);
+	struct dmabuf_item *item;
+
+	wl_array_for_each(item, &batch->bufs)
+		item_do_create(client, item);
+}
+
+static const struct zlinux_dmabuf_batch_interface
+                    dmabuf_batch_implementation = {
+	dmabuf_batch_destroy,
+	dmabuf_batch_add_buffer,
+	dmabuf_batch_create
+};
+
+static void
+linux_dmabuf_destroy(struct wl_client *client, struct wl_resource *resource)
+{
+	wl_resource_destroy(resource);
+}
+
+static void
+linux_dmabuf_create_batch(struct wl_client *client,
+			  struct wl_resource *parent_resource,
+			  uint32_t batch_id)
+{
+	struct dmabuf_batch *batch;
+	uint32_t version = wl_resource_get_version(parent_resource);
+
+	batch = zalloc(sizeof *batch);
+	if (!batch)
+		goto err_out;
+
+	batch->resource = wl_resource_create(client,
+	                                     &zlinux_dmabuf_batch_interface,
+					     version,
+					     batch_id);
+	if (!batch->resource)
+		goto err_dealloc;
+
+	wl_resource_set_implementation(batch->resource,
+				       &dmabuf_batch_implementation,
+				       batch, destroy_dmabuf_batch);
+
+	wl_array_init(&batch->bufs);
+
+	return;
+
+err_dealloc:
+	free(batch);
+
+err_out:
+	wl_resource_post_no_memory(parent_resource);
 }
 
 WL_EXPORT struct linux_dmabuf_buffer *
@@ -285,7 +336,6 @@ linux_dmabuf_buffer_get(struct wl_resource *resource)
 static const struct zlinux_dmabuf_interface linux_dmabuf_implementation = {
 	linux_dmabuf_destroy,
 	linux_dmabuf_create_batch,
-	linux_dmabuf_create_buffer
 };
 
 static void

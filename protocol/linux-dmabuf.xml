@@ -18,8 +18,7 @@
 
     THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS
     SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
-    FITNESS, IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
-    SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    FITNESS, IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
     WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
     AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
     ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
@@ -114,33 +113,16 @@
 
     <request name="create_batch">
       <description summary="create a collection of dmabufs">
-        This temporary object is used to collect multiple dmabuf handles
-        into a single batch.
+        This temporary object is used to collect multiple dmabuf buffers
+        into a single batched creation request.
       </description>
-      <arg name="batch_id" type="new_id" interface="dmabuf_batch"/>
+      <arg name="batch_id" type="new_id"
+           interface="zlinux_dmabuf_batch"/>
     </request>
 
-    <request name="create_buffer">
-      <description summary="create a dmabuf-based wl_buffer">
-        The result of the operation will be returned via the provided
-        zlinux_dmabuf_create_feedback object.
-
-        The dmabuf_batch object must be destroyed immediately after
-        after this request.
-
-        Any errors in importing the set of dmabufs can be delivered as
-        protocol errors immediately or later.
-      </description>
-      <arg name="batch" type="object" interface="dmabuf_batch"/>
-      <arg name="width" type="int"/>
-      <arg name="height" type="int"/>
-      <arg name="format" type="uint" summary="from format enum"/>
-      <arg name="feedback" type="new_id" interface="zlinux_dmabuf_create_feedback"/>
-    </request>
-
-    <event name="format">
+   <event name="format">
       <description summary="supported buffer format">
-        This event advertises one buffer format that the server support.
+        This event advertises one buffer format that the server supports.
         All the supported formats advertised once when the client
         binds to this interface. A roundtrip after binding guarantees,
         that the client has received all supported formats.
@@ -150,74 +132,106 @@
 
   </interface>
 
-  <interface name="zlinux_dmabuf_create_feedback" version="1">
-    <description summary="feedback for buffer creation">
-      This interface is used to keep track of a buffer creation
-      operation.
+  <interface name="zlinux_dmabuf_batch" version="1">
+    <description summary="a collection of dmabuf buffers">
+      Import multiple buffers through a single batch request. Each logical
+      buffer object, added through the add_buffer request, is represented by a
+      zlinux_dmabuf_buffer_create object, and may contain multiple planes which
+      together result in one wl_buffer.
     </description>
 
-    <event name="create_successful">
+    <request name="destroy" type="destructor">
+      <description summary="delete this object, used or not">
+        Upon deleting this object, all objects created by the add_buffer
+        request will be destroyed.
+
+        This request may be called before issuing the create request, which
+        will cancel the request and destroy all the child buffers. When the
+        create request has been called, this object must not be destroyed
+        until results for all child buffers have been received.
+      </description>
+    </request>
+
+    <request name="add_buffer">
+      <description summary="add buffer to batch">
+        Create a new dmabuf buffer to add to the batch creation request.
+        Once added to a batch, a buffer cannot be removed.
+      </description>
+
+      <arg name="buffer" type="new_id" interface="zlinux_dmabuf_buffer_create"
+           description="new dmabuf_buffer"/>
+      <arg name="width" type="int" description="width in pixels"/>
+      <arg name="height" type="int" description="height in pixels"/>
+      <arg name="format" type="uint" summary="format used for import"/>
+    </request>
+
+    <request name="create">
+      <description summary="create a dmabuf-based wl_buffer">
+        Finalise the batch by attempting to create new buffers for each buffer
+        registered with the add_buffer request.
+
+        The result will be returned in each zlinux_dmabuf_buffer_create object,
+        through the success or failure events. The zlinux_dmabuf_batch object
+        cannot be used after this request, and must be destroyed only after the
+        success or failure events have been returned for each buffer added to
+        the batch.
+      </description>
+    </request>
+
+  </interface>
+
+  <interface name="zlinux_dmabuf_buffer_create" version="1">
+    <description summary="one dmabuf creation request">
+      Request to create one dmabuf_buffer. Each buffer may have multiple
+      planes. The buffer creation is triggered by the parent
+      zlinux_dmabuf_batch object's create request. Once added to a
+      batch, the buffer creation request cannot be cancelled.
+    </description>
+
+    <!-- The object is destroyed by its parent, and thus has no individual
+         destroy request. -->
+
+    <request name="add_plane">
+      <description summary="add one plane to the wl_buffer">
+        This request adds a single plane to the set used in this dmabuf.
+        Single-planar buffers will only need to call this request once,
+        whereas multi-planar buffers will need to call this once for each
+        plane.
+
+        The same file descriptor may be passed multiple times for the same
+        buffer.
+      </description>
+
+      <arg name="plane" type="int" description="zero-indexed plane number"/>
+      <arg name="fd" type="fd" description="file descriptor for this plane"/>
+      <arg name="offset" type="int"
+          description="offset in bytes for start of pixel data"/>
+      <arg name="stride" type="uint"
+           description="bytes between start of consecutive scanlines"/>
+    </request>
+
+    <event name="succeeded">
       <description summary="buffer creation succeeded">
         This event indicates that the attempted buffer creation was
         successful. It contains the id of the wl_buffer wrapping
         the dmabuf.
 
-        Upon receiving this event, the client should destroy the
-        zlinux_dmabuf_create_feedback object.
+        Upon receiving this event, the client must destroy the
+        zlinux_dmabuf_buffer_create object.
       </description>
       <arg name="buffer_id" type="new_id" interface="wl_buffer"/>
     </event>
-    <event name="create_failed">
-      <description summary="buffer creation failed">
-        This event indicates that the attempted buffer creation was
-        has failed. It usually means that one of the dmabuf constraints
-        has not been fulfilled.
 
-        Upon receiving this event, the client should destroy the
-        zlinux_dmabuf_create_feedback object.
+    <event name="failed">
+      <description summary="buffer creation failed">
+        This event indicates that the attempted buffer creation failed.
+        It usually means that one of the constraints for importing the
+        buffer on the compositor was not fulfilled.
+
+        Upon receiving this event, the client must destroy the
+        zlinux_dmabuf_buffer_create object.
       </description>
     </event>
-  </interface>
-
-  <interface name="dmabuf_batch" version="1">
-    <description summary="a collection of dmabufs">
-      This is a collection of dmabufs, forming a single logical buffer.
-      Usually only one dmabuf is needed, but some multi-planar formats
-      may require more.
-
-      The order of dmabufs added for this object is significant, and must
-      match the expectations of the format argument to
-      linux_dmabuf.create_buffer.
-    </description>
-
-    <request name="destroy" type="destructor">
-      <description summary="delete this object, used or not">
-      </description>
-    </request>
-
-    <request name="add">
-      <description summary="add a dmabuf to the wl_buffer">
-        Multi-planar formats may require using more than one
-        dmabuf for passing all the data for one logical buffer.
-        This request adds one dmabuf to the set in this dmabuf_batch.
-
-        When one dmabuf has several planar channels, offset1 &amp; stride1 and
-        offset2 &amp; stride2 must be used to denote them without sending a
-        new add_dmabuf request which would create a new fd in the server
-        while still pointing at the same dmabuf.
-
-        offset0 and stride0 must always be set. Other unused offsets and
-        strides must be zero.
-      </description>
-
-      <arg name="name" type="fd"/>
-      <arg name="offset0" type="int"/>
-      <arg name="stride0" type="int"/>
-      <arg name="offset1" type="int"/>
-      <arg name="stride1" type="int"/>
-      <arg name="offset2" type="int"/>
-      <arg name="stride2" type="int"/>
-    </request>
 
   </interface>
 
