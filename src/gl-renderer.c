@@ -1332,7 +1332,7 @@ gl_renderer_attach_dmabuf(struct weston_surface *surface,
 
 	buffer->width = dmabuf->width;
 	buffer->height = dmabuf->height;
-	buffer->y_inverted = 1; /* XXX: readlly? */
+	buffer->y_inverted = !dmabuf->gl_coords;
 
 	attribs[atti++] = EGL_WIDTH;
 	attribs[atti++] = dmabuf->width;

@@ -911,7 +911,8 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 			.format = dmabuf->format
 		};
 
-		if (dmabuf->n_planes != 1 || dmabuf->offset[0] != 0)
+		if (dmabuf->n_planes != 1 || dmabuf->offset[0] != 0 ||
+		    dmabuf->gl_coords)
 			return NULL;
 
 		bo = gbm_bo_import(c->gbm, GBM_BO_IMPORT_FD, &gbm_dmabuf,

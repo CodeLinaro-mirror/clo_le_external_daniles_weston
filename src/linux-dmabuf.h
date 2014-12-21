@@ -30,6 +30,7 @@ struct linux_dmabuf_buffer {
 	int32_t width;
 	int32_t height;
 	uint32_t format;
+	bool gl_coords;
 	int n_planes;
 	int dmabuf_fd[MAX_DMABUF_PLANES];
 	int offset[MAX_DMABUF_PLANES];

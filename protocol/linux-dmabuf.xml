@@ -156,6 +156,10 @@
       <description summary="add buffer to batch">
         Create a new dmabuf buffer to add to the batch creation request.
         Once added to a batch, a buffer cannot be removed.
+
+        The graph_coordinates parameter should be set to zero for buffers using
+        scanout/natural co-ordinate space (top-left origin), or non-zero for
+        buffers using graph/OpenGL co-ordinate space (bottom-left origin).
       </description>
 
       <arg name="buffer" type="new_id" interface="zlinux_dmabuf_buffer_create"
@@ -163,6 +167,8 @@
       <arg name="width" type="int" description="width in pixels"/>
       <arg name="height" type="int" description="height in pixels"/>
       <arg name="format" type="uint" summary="format used for import"/>
+      <arg name="graph_coordinates" type="uint"
+           summary="non-zero if buffer has origin at bottom-left corner"/>
     </request>
 
     <request name="create">

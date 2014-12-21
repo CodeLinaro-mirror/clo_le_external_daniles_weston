@@ -162,7 +162,7 @@ map_bo(struct buffer *my_buf)
 }
 
 static void
-fill_content(struct buffer *my_buf)
+fill_content(struct buffer *my_buf, bool inverted)
 {
 	int x = 0, y = 0;
 	uint32_t *pix;
@@ -170,7 +170,12 @@ fill_content(struct buffer *my_buf)
 	assert(my_buf->mmap);
 
 	for (y = 0; y < my_buf->height; y++) {
-		pix = (uint32_t *)(my_buf->mmap + y * my_buf->stride);
+		if (inverted)
+			pix = (uint32_t *)(my_buf->mmap +
+			                   ((my_buf->height - y - 1) *
+			                    my_buf->stride));
+		else
+			pix = (uint32_t *)(my_buf->mmap + y * my_buf->stride);
 		for (x = 0; x < my_buf->width; x++) {
 			*pix++ = (0xff << 24) | ((x % 256) << 16) |
 			         ((y % 256) << 8) | 0xf0;
@@ -216,7 +221,7 @@ static const struct zlinux_dmabuf_buffer_create_listener
 
 static int
 create_dmabuf_buffer(struct display *display, struct buffer *buffer,
-		     int width, int height)
+		     int width, int height, bool inverted)
 {
 	struct zlinux_dmabuf_batch *batch;
 
@@ -238,7 +243,7 @@ create_dmabuf_buffer(struct display *display, struct buffer *buffer,
 		fprintf(stderr, "map_bo failed\n");
 		goto error2;
 	}
-	fill_content(buffer);
+	fill_content(buffer, inverted);
 	unmap_bo(buffer);
 
 	if (drm_intel_bo_gem_export_to_prime(buffer->bo, &buffer->dmabuf_fd) != 0) {
@@ -258,7 +263,7 @@ create_dmabuf_buffer(struct display *display, struct buffer *buffer,
 	buffer->create = zlinux_dmabuf_batch_add_buffer(batch,
 	                                                buffer->width,
 	                                                buffer->height,
-	                                                ZLINUX_DMABUF_FORMAT_XRGB8888);
+	                                                ZLINUX_DMABUF_FORMAT_XRGB8888, inverted);
 	zlinux_dmabuf_buffer_create_add_listener(buffer->create,
 	                                         &create_listener, buffer);
 	zlinux_dmabuf_buffer_create_add_plane(buffer->create, 0,
@@ -379,7 +384,8 @@ window_next_buffer(struct window *window)
 
 	if (!buffer->buffer) {
 		ret = create_dmabuf_buffer(window->display, buffer,
-					   window->width, window->height);
+					   window->width, window->height,
+					   (buffer == &window->buffers[0]));
 
 		if (ret < 0)
 			return NULL;

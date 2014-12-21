@@ -37,6 +37,7 @@ struct dmabuf_item {
 	int width;
 	int height;
 	uint32_t format;
+	bool gl_coords;
 	int n_planes;
 	int fds[MAX_DMABUF_PLANES];
 	int32_t offsets[MAX_DMABUF_PLANES];
@@ -111,7 +112,7 @@ dmabuf_batch_destroy(struct wl_client *client, struct wl_resource *resource)
 static void
 dmabuf_batch_add_buffer(struct wl_client *client, struct wl_resource *resource,
                         uint32_t item_id, int32_t width, int32_t height,
-                        uint32_t format)
+                        uint32_t format, uint32_t gl_coords)
 {
 	struct dmabuf_batch *batch = wl_resource_get_user_data(resource);
 	struct dmabuf_item *buf;
@@ -127,6 +128,7 @@ dmabuf_batch_add_buffer(struct wl_client *client, struct wl_resource *resource,
 	buf->width = width;
 	buf->height = height;
 	buf->format = format;
+	buf->gl_coords = gl_coords;
 	for (plane = 0; plane < MAX_DMABUF_PLANES; plane++) {
 		buf->fds[plane] = -1;
 		buf->offsets[plane] = 0;
@@ -217,6 +219,7 @@ item_do_create(struct wl_client *client, struct dmabuf_item *item)
 	buffer->width = item->width;
 	buffer->height = item->height;
 	buffer->format = item->format;
+	buffer->gl_coords = item->gl_coords;
 	buffer->n_planes = item->n_planes;
 
 	for (plane = 0; plane < item->n_planes; plane++) {
