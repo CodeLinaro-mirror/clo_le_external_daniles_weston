@@ -47,6 +47,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <errno.h>
+#include <dirent.h>
 
 #ifdef HAVE_LIBUNWIND
 #define UNW_LOCAL_ONLY
@@ -5240,6 +5241,51 @@ weston_transform_to_string(uint32_t output_transform)
 }
 
 
+static void
+do_load_global_module (const char *path, const char *file)
+{
+	char *module;
+
+	asprintf (&module, "%s/%s", path, file);
+	weston_log ("Loading %s\n", module);
+	dlopen(module, RTLD_LAZY | RTLD_GLOBAL);
+
+	free (module);
+}
+
+static void
+load_weston_egl_stack (void)
+{
+/* Some vendor GL stacks don't support multiple windowing sytems in one
+ * library, make handling these slightly easier by preloading all libraries in
+ * the vendor_egl subdir of the weston module directory. This allows a vendor
+ * GL stack to simply dump all libraries that are only for use by weston in
+ * that location.
+ * In the case some modules need to be loaded very early on, they need to be
+ * added to the vendor_early_modules list
+ */
+	char *vendor_dir = MODULEDIR"/vendor_egl";
+	struct dirent *entry;
+	DIR *d;
+	int i;
+	char *vendor_early_modules[] = { "libmali.so", NULL };
+
+	/* First try the early modules */
+	for (i = 0; vendor_early_modules[i] != NULL; i++)
+		do_load_global_module (vendor_dir, vendor_early_modules[i]);
+
+	d = opendir(vendor_dir);
+	if (d == NULL)
+		return;
+
+	while ((entry = readdir(d)) != NULL) {
+		if (entry->d_type != DT_REG)
+			continue;
+		do_load_global_module (vendor_dir, entry->d_name);
+	}
+	closedir(d);
+}
+
 int main(int argc, char *argv[])
 {
 	int ret = EXIT_SUCCESS;
@@ -5303,6 +5349,7 @@ int main(int argc, char *argv[])
 	log_uname();
 
 	verify_xdg_runtime_dir();
+	load_weston_egl_stack();
 
 	display = wl_display_create();
 
