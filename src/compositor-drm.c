@@ -141,16 +141,20 @@ struct drm_output;
 
 struct drm_fb {
 	struct drm_output *output;
-	uint32_t fb_id, stride, handle, size;
+	uint32_t fb_id;
 	int fd;
 	int is_client_buffer;
 	struct weston_buffer_reference buffer_ref;
 
 	/* Used by gbm fbs */
 	struct gbm_bo *bo;
+	uint32_t strides[4];
+	uint32_t offsets[4];
+	uint32_t handles[4];
 
 	/* Used by dumb fbs */
 	void *map;
+	uint32_t handle, size;
 };
 
 struct drm_edid {
@@ -288,12 +292,12 @@ drm_fb_create_dumb(struct drm_compositor *ec, unsigned width, unsigned height)
 		goto err_fb;
 
 	fb->handle = create_arg.handle;
-	fb->stride = create_arg.pitch;
+	fb->strides[0] = create_arg.pitch;
 	fb->size = create_arg.size;
 	fb->fd = ec->drm.fd;
 
 	ret = drmModeAddFB(ec->drm.fd, width, height, 24, 32,
-			   fb->stride, fb->handle, &fb->fb_id);
+			   fb->strides[0], fb->handle, &fb->fb_id);
 	if (ret)
 		goto err_bo;
 
@@ -345,11 +349,11 @@ drm_fb_destroy_dumb(struct drm_fb *fb)
 
 static struct drm_fb *
 drm_fb_get_from_bo(struct gbm_bo *bo,
-		   struct drm_compositor *compositor, uint32_t format)
+		    struct drm_compositor *compositor, uint32_t format)
 {
 	struct drm_fb *fb = gbm_bo_get_user_data(bo);
 	uint32_t width, height;
-	uint32_t handles[4], pitches[4], offsets[4];
+	uint32_t handles[4];
 	int ret;
 
 	if (fb)
@@ -359,14 +363,16 @@ drm_fb_get_from_bo(struct gbm_bo *bo,
 	if (fb == NULL)
 		return NULL;
 
-	fb->bo = bo;
-
 	width = gbm_bo_get_width(bo);
 	height = gbm_bo_get_height(bo);
-	fb->stride = gbm_bo_get_stride(bo);
-	fb->handle = gbm_bo_get_handle(bo).u32;
-	fb->size = fb->stride * height;
+	fb->bo = bo;
+	fb->strides[0] = gbm_bo_get_stride(bo);
+	fb->offsets[0] = 0;
+	handles[0] = gbm_bo_get_handle(bo).u32;
+
 	fb->fd = compositor->drm.fd;
+	fb->handle = 0;
+	fb->size = 0;
 
 	if (compositor->min_width > width || width > compositor->max_width ||
 	    compositor->min_height > height ||
@@ -378,12 +384,8 @@ drm_fb_get_from_bo(struct gbm_bo *bo,
 	ret = -1;
 
 	if (format && !compositor->no_addfb2) {
-		handles[0] = fb->handle;
-		pitches[0] = fb->stride;
-		offsets[0] = 0;
-
 		ret = drmModeAddFB2(compositor->drm.fd, width, height,
-				    format, handles, pitches, offsets,
+				    format, handles, fb->strides, fb->offsets,
 				    &fb->fb_id, 0);
 		if (ret) {
 			weston_log("addfb2 failed: %m\n");
@@ -394,7 +396,7 @@ drm_fb_get_from_bo(struct gbm_bo *bo,
 
 	if (ret)
 		ret = drmModeAddFB(compositor->drm.fd, width, height, 24, 32,
-				   fb->stride, fb->handle, &fb->fb_id);
+				   fb->strides[0], handles[0], &fb->fb_id);
 
 	if (ret) {
 		weston_log("failed to create kms fb: %m\n");
@@ -429,12 +431,10 @@ drm_output_release_fb(struct drm_output *output, struct drm_fb *fb)
 	if (fb->map &&
             (fb != output->dumb[0] && fb != output->dumb[1])) {
 		drm_fb_destroy_dumb(fb);
-	} else if (fb->bo) {
-		if (fb->is_client_buffer)
-			gbm_bo_destroy(fb->bo);
-		else
-			gbm_surface_release_buffer(output->surface,
-						   fb->bo);
+	} else if (fb->is_client_buffer) {
+		gbm_bo_destroy(fb->bo);
+	} else {
+		gbm_surface_release_buffer(output->surface, fb->bo);
 	}
 }
 
@@ -618,7 +618,7 @@ drm_output_repaint(struct weston_output *output_base,
 
 	mode = container_of(output->base.current_mode, struct drm_mode, base);
 	if (!output->current ||
-	    output->current->stride != output->next->stride) {
+	    output->current->strides[0] != output->next->strides[0]) {
 		ret = drmModeSetCrtc(compositor->drm.fd, output->crtc_id,
 				     output->next->fb_id, 0, 0,
 				     &output->connector_id, 1,
@@ -854,10 +854,12 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 	struct drm_sprite *s;
 	struct linux_dmabuf_buffer *dmabuf;
 	int found = 0;
-	struct gbm_bo *bo;
+	int i;
+	int err;
 	pixman_region32_t dest_rect, src_rect;
 	pixman_box32_t *box, tbox;
 	uint32_t format;
+	uint32_t handles[4];
 	wl_fixed_t sx1, sy1, sx2, sy2;
 
 	if (c->gbm == NULL)
@@ -903,38 +905,82 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 		return NULL;
 
 	if ((dmabuf = linux_dmabuf_buffer_get(buffer_resource))) {
-		struct gbm_import_fd_data gbm_dmabuf = {
-			.fd     = dmabuf->dmabuf_fd[0],
-			.width  = dmabuf->width,
-			.height = dmabuf->height,
-			.stride = dmabuf->stride[0],
-			.format = dmabuf->format
-		};
+		struct drm_fb *fb = zalloc(sizeof(*fb));
 
-		if (dmabuf->n_planes != 1 || dmabuf->offset[0] != 0 ||
-		    dmabuf->gl_coords)
+		if (!fb)
 			return NULL;
 
-		bo = gbm_bo_import(c->gbm, GBM_BO_IMPORT_FD, &gbm_dmabuf,
-				   GBM_BO_USE_SCANOUT);
+		/* We don't currently support Y-inversion. */
+		if (dmabuf->gl_coords)
+			return NULL;
+
+		for (i = 0; i < dmabuf->n_planes; i++) {
+			struct drm_prime_handle prime = {
+				.fd = dmabuf->dmabuf_fd[i]
+			};
+
+			fb->strides[i] = dmabuf->stride[i];
+			fb->offsets[i] = dmabuf->offset[i];
+
+			err = ioctl(c->drm.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE,
+			            &prime);
+			if (err) {
+				while (--i > 0) {
+					struct drm_gem_close gem_close = {
+						.handle = fb->handles[i]
+					}
+					(void) ioctl(c->drm.fd,
+					             DRM_IOCTL_GEM_CLOSE,
+					             &gem_close);
+				}
+				free(fb);
+				return NULL; /* XXX and leak everything */
+			}
+			handles[i] = prime.handle;
+		}
+
+		err = drmModeAddFB2(c->drm.fd, dmabuf->width, dmabuf->height,
+		                    dmabuf->format, handles, fb->strides,
+		                    fb->offsets, &fb->fb_id, 0);
+		if (err) {
+			for (i = 0; i < dmabuf->n_planes; i++) {
+				struct drm_gem_close gem_close = {
+					.handle = fb->handles[i]
+				}
+
+				if (!fb->handles[i])
+					break;
+
+				(void) ioctl(c->drm.fd, DRM_IOCTL_GEM_CLOSE,
+				             &gem_close)
+			}
+			free(fb);
+			return NULL;
+		}
+
+		s->next = fb;
 	} else {
+		struct gbm_bo *bo;
+
 		bo = gbm_bo_import(c->gbm, GBM_BO_IMPORT_WL_BUFFER,
 				   buffer_resource, GBM_BO_USE_SCANOUT);
-	}
-	if (!bo)
-		return NULL;
+		if (!bo)
+			return NULL;
 
-	format = drm_output_check_sprite_format(s, ev, bo);
-	if (format == 0) {
-		gbm_bo_destroy(bo);
-		return NULL;
+		format = drm_output_check_sprite_format(s, ev, bo);
+		if (format == 0) {
+			gbm_bo_destroy(bo);
+			return NULL;
+		}
+
+		s->next = drm_fb_get_from_bo(bo, c, format);
+		if (!s->next) {
+			gbm_bo_destroy(bo);
+			return NULL;
+		}
 	}
 
-	s->next = drm_fb_get_from_bo(bo, c, format);
-	if (!s->next) {
-		gbm_bo_destroy(bo);
-		return NULL;
-	}
+	/* XXX: Check number of BOs == number of planes required by format. */
 
 	drm_fb_set_buffer(s->next, ev->surface->buffer_ref.buffer);
 
@@ -1688,7 +1734,7 @@ drm_output_init_pixman(struct drm_output *output, struct drm_compositor *c)
 		output->image[i] =
 			pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h,
 						 output->dumb[i]->map,
-						 output->dumb[i]->stride);
+						 output->dumb[i]->strides[0]);
 		if (!output->image[i])
 			goto err;
 	}
