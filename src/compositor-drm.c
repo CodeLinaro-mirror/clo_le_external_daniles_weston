@@ -1211,7 +1211,7 @@ drm_output_check_scanout_format(struct drm_output *output,
 					  output->base.height);
 		pixman_region32_subtract(&r, &r, &es->opaque);
 
-		if (!pixman_region32_not_empty(&r))
+		if (1 || !pixman_region32_not_empty(&r))
 			format = GBM_FORMAT_XRGB8888;
 
 		pixman_region32_fini(&r);
@@ -1913,7 +1913,7 @@ drm_output_check_plane_format(struct drm_plane *p,
 					  ev->surface->height);
 		pixman_region32_subtract(&r, &r, &ev->surface->opaque);
 
-		if (!pixman_region32_not_empty(&r))
+		if (1 || !pixman_region32_not_empty(&r))
 			format = GBM_FORMAT_XRGB8888;
 
 		pixman_region32_fini(&r);

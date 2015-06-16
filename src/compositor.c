@@ -5441,6 +5441,7 @@ int main(int argc, char *argv[])
 	if (argc > 1)
 		goto out;
 
+	weston_timeline_open(ec);
 	weston_compositor_wake(ec);
 
 	wl_display_run(display);
