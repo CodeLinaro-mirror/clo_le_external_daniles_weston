@@ -994,6 +994,8 @@ drm_plane_crtc_supported(struct drm_output *output, uint32_t supported)
 		if (c->crtcs[crtc] != output->crtc_id)
 			continue;
 
+		weston_log("supported check: mask %x, crtc idx %d\n",
+			   supported, crtc);
 		if (supported & (1 << crtc))
 			return -1;
 	}
@@ -1245,6 +1247,8 @@ drm_output_prepare_scanout_view(struct drm_output *output,
 	struct gbm_bo *bo;
 	uint32_t format;
 
+	/* XXX: Synchronise this with the conditions in prepare_overlay_view
+	 *      a bit; see also comment there about doing two passes. */
 	if (ev->geometry.x != output->base.x ||
 	    ev->geometry.y != output->base.y ||
 	    buffer == NULL || c->gbm == NULL ||
@@ -1539,6 +1543,8 @@ drm_output_repaint_atomic(struct weston_output *output_base,
 		return -1;
 	}
 
+	weston_log("beginning atomic repaint\n");
+
 	req = drmModeAtomicAlloc();
 	if (!req) {
 		weston_log("DRM: couldn't allocate atomic request\n");
@@ -1560,6 +1566,7 @@ drm_output_repaint_atomic(struct weston_output *output_base,
 		if (plane->output != output)
 			continue;
 
+		weston_log("atomic repaint: begin plane %d\n", plane->plane_id);
 		/* XXX: We shouldn't be forcing this really, but unfortunately
 		 *      when we populate the values in the test modeset, there
 		 *      is no notion of it being a temporary request; thus
@@ -1573,9 +1580,11 @@ drm_output_repaint_atomic(struct weston_output *output_base,
 			wl_list_insert(&output->plane_flip_list,
 				       &plane->flip_link);
 		}
+		weston_log("atomic repaint: end plane %d\n", plane->plane_id);
 	}
 
 	if (!any_submitted) {
+		weston_log("warning: repaint with no damage; forcing flip anyway\n");
 		plane = output->primary_plane;
 		ret = drm_output_populate_atomic_plane(output, plane, req, true);
 		if (ret < 0)
@@ -1596,6 +1605,8 @@ drm_output_repaint_atomic(struct weston_output *output_base,
 		goto err_pageflip;
 	}
 	drmModeAtomicFree(req);
+
+	weston_log("end atomic repaint\n");
 
 	if (!output->primary_plane->current) {
 		drm_crtc_update_success(output);
@@ -1750,6 +1761,7 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 
 	if (!output->primary_plane->current) {
 		/* We can't page flip if there's no mode set */
+		weston_log("start_repaint_loop: no modeset pending\n");
 		goto finish_frame;
 	}
 
@@ -1758,6 +1770,7 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 	if (compositor->atomic_modeset) {
 		drmModeAtomicReq *req = drmModeAtomicAlloc();
 
+		weston_log("start_repaint_loop: begin atomic\n");
 		output->primary_plane->next = output->primary_plane->current;
 
 		if (output->dpms != WESTON_DPMS_ON) {
@@ -1790,6 +1803,8 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 		wl_list_insert(&output->plane_flip_list,
 			       &output->primary_plane->flip_link);
 
+		weston_log("start_repaint_loop: end atomic\n");
+
 		drm_plane_update_success(output->primary_plane);
 	} else if (drmModePageFlip(compositor->drm.fd, output->crtc_id, fb_id,
 				   DRM_MODE_PAGE_FLIP_EVENT, output) < 0) {
@@ -1800,6 +1815,7 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 	return;
 
 finish_frame:
+	weston_log("DRM: cannot pageflip when starting repaint loop\n");
 	/* if we cannot page-flip, immediately finish frame */
 	weston_compositor_read_presentation_clock(&compositor->base, &ts);
 	weston_output_finish_frame(output_base, &ts,
@@ -1859,9 +1875,15 @@ page_flip_handler(int fd, unsigned int frame,
 
 	drm_output_update_msc(output, frame);
 
+	weston_log("pageflip event: pending %d, time %u/%u, vblank pending %d\n",
+		   output->page_flip_pending, sec, usec, output->vblank_pending);
+
 	if (compositor->atomic_modeset) {
 		wl_list_for_each_safe(plane, plane_tmp,
 				      &output->plane_flip_list, flip_link) {
+			weston_log("    finishing flip for plane %d (%p/%p)\n",
+				   plane->plane_id, plane->current,
+				   plane->next);
 			if (plane->current != plane->next)
 				drm_output_release_fb(output, plane->current);
 			plane->current = plane->next;
@@ -1919,9 +1941,11 @@ drm_output_check_plane_format(struct drm_plane *p,
 		pixman_region32_fini(&r);
 	}
 
-	for (i = 0; i < p->count_formats; i++)
+	for (i = 0; i < p->count_formats; i++) {
+		weston_log("supported plane format: %x\n", p->formats[i]);
 		if (p->formats[i] == format)
 			return format;
+	}
 
 	return 0;
 }
@@ -1993,15 +2017,24 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 		if (!bo)
 			continue;
 
-		if (!drm_plane_crtc_supported(output, p->possible_crtcs))
+		if (!drm_plane_crtc_supported(output, p->possible_crtcs)) {
+			weston_log("plane %d doesn't support CRTC %d\n",
+				   p->plane_id, output->crtc_id);
 			continue;
+		}
 
-		if (p->type != WDRM_PLANE_TYPE_OVERLAY)
+		if (p->type != WDRM_PLANE_TYPE_OVERLAY) {
+			weston_log("plane %d is wrong type (%d)\n",
+				   p->plane_id, p->type);
 			continue;
+		}
 
 		format = drm_output_check_plane_format(p, ev, bo);
-		if (format == 0)
+		if (format == 0) {
+			weston_log("plane %d doesn't support format %x\n",
+				   p->plane_id, gbm_bo_get_format(bo));
 			continue;
+		}
 
 		/* XXX: At this point, we need two runs through assign_planes;
 		 *      one to prepare any necessary views, and see if there
@@ -2029,6 +2062,8 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 	/* If this buffer (view) was previously on a plane, but is being moved
 	 * off, then get rid of it. */
 	if (cur && (!found || cur != p)) {
+		weston_log("dropping plane %d for view %p; new %d\n",
+			   cur->plane_id, ev, found ? p->plane_id : 0);
 		assert(cur->next == NULL);
 		cur->output = NULL;
 		wl_list_remove(&cur->view_destroy.link);
@@ -2056,6 +2091,8 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 	}
 	p->output = output;
 	p->view = ev;
+	weston_log("picked plane %d for view %p, next %p\n", p->plane_id, ev,
+		   p->next);
 	wl_signal_add(&ev->destroy_signal, &p->view_destroy);
 
 	box = pixman_region32_extents(&ev->transform.boundingbox);
@@ -2322,6 +2359,9 @@ drm_assign_planes(struct weston_output *output_base)
 
 			int saved_cursor = drmModeAtomicGetCursor(req);
 
+			weston_log("trying plane %d for client buffer\n",
+				   plane->plane_id);
+
 			/* This is not matched with an update_success, as we
 			 * never actually commit it, just check that it could
 			 * potentially be committed at some stage. */
@@ -2334,6 +2374,7 @@ drm_assign_planes(struct weston_output *output_base)
 							  output);
 			if (ret != 0) {
 				drmModeAtomicSetCursor(req, saved_cursor);
+				weston_log("    ... no luck [kernel].\n");
 				if (plane->next) {
 					drm_output_release_fb(output,
 							      plane->next);
@@ -2343,6 +2384,9 @@ drm_assign_planes(struct weston_output *output_base)
 				plane->view = NULL;
 				wl_list_remove(&plane->view_destroy.link);
 				next_plane = NULL;
+			}
+			else {
+				weston_log("    \\o/\n");
 			}
 		}
 
@@ -3762,6 +3806,7 @@ drm_plane_view_destroyed(struct wl_listener *listener, void *data)
 
 	assert(plane->view == data);
 	plane->view = NULL;
+	weston_log("view %p destroyed for plane %d\n", data, plane->plane_id);
 }
 
 /**
@@ -3803,6 +3848,8 @@ drm_plane_create(struct drm_compositor *ec, const drmModePlane *kplane)
 	       kplane->count_formats * sizeof(kplane->formats[0]));
 
 	if (!plane_properties_init(plane)) {
+		weston_log("couldn't init plane properties for %d\n",
+			   plane->plane_id);
 		free(plane);
 		return NULL;
 	}
@@ -3871,10 +3918,14 @@ create_sprites(struct drm_compositor *ec)
 		if (!kplane)
 			continue;
 
+		weston_log("creating new plane %d\n", kplane_res->planes[i]);
+
 		drm_plane = drm_plane_create(ec, kplane);
 		drmModeFreePlane(kplane);
-		if (!drm_plane)
+		if (!drm_plane) {
+			weston_log("couldn't create plane %d!\n", kplane_res->planes[i]);
 			continue;
+		}
 
 		if (drm_plane->type == WDRM_PLANE_TYPE_OVERLAY)
 			weston_compositor_stack_plane(&ec->base,
