@@ -221,11 +221,15 @@ struct drm_output {
 	struct gbm_surface *gbm_surface;
 	struct gbm_bo *gbm_cursor_bo[2];
 	struct weston_plane cursor_plane;
-	/* Plane currently being directly displayed by KMS */
-	struct weston_plane scanout_plane;
 	struct weston_view *cursor_view;
 	int current_cursor;
-	struct drm_fb *fb_current, *fb_pending, *fb_last;
+
+	/* Plane currently being directly displayed by KMS */
+	struct weston_plane scanout_plane;
+	struct drm_plane_state state_last;
+	struct drm_plane_state state_cur;
+	struct drm_plane_state state_pending;
+
 	struct backlight *backlight;
 
 	struct drm_fb *dumb[2];
@@ -582,13 +586,25 @@ drm_output_prepare_scanout_view(struct drm_output *output,
 		return NULL;
 	}
 
-	output->fb_pending = drm_fb_get_from_bo(bo, b, format);
-	if (!output->fb_pending) {
+	output->state_pending.fb = drm_fb_get_from_bo(bo, b, format);
+	if (!output->state_pending.fb) {
 		gbm_bo_destroy(bo);
 		return NULL;
 	}
 
-	drm_fb_set_buffer(output->fb_pending, buffer);
+	drm_fb_set_buffer(output->state_pending.fb, buffer);
+
+	output->state_pending.output = output;
+
+	output->state_pending.src_x = 0;
+	output->state_pending.src_y = 0;
+	output->state_pending.src_w = output->base.width;
+	output->state_pending.src_h = output->base.height;
+
+	output->state_pending.dest_x = 0;
+	output->state_pending.dest_y = 0;
+	output->state_pending.dest_w = output->base.width;
+	output->state_pending.dest_h = output->base.height;
 
 	return &output->scanout_plane;
 }
@@ -608,8 +624,8 @@ drm_output_render_gl(struct drm_output *output, pixman_region32_t *damage)
 		return;
 	}
 
-	output->fb_pending = drm_fb_get_from_bo(bo, b, output->gbm_format);
-	if (!output->fb_pending) {
+	output->state_pending.fb = drm_fb_get_from_bo(bo, b, output->gbm_format);
+	if (!output->state_pending.fb) {
 		weston_log("failed to get drm_fb for bo\n");
 		gbm_surface_release_buffer(output->gbm_surface, bo);
 		return;
@@ -632,7 +648,7 @@ drm_output_render_pixman(struct drm_output *output, pixman_region32_t *damage)
 
 	output->current_image ^= 1;
 
-	output->fb_pending = output->dumb[output->current_image];
+	output->state_pending.fb = output->dumb[output->current_image];
 	pixman_renderer_output_set_buffer(&output->base,
 					  output->image[output->current_image]);
 
@@ -652,6 +668,21 @@ drm_output_render(struct drm_output *output, pixman_region32_t *damage)
 		drm_output_render_pixman(output, damage);
 	else
 		drm_output_render_gl(output, damage);
+
+	if (!output->state_pending.fb)
+		return;
+
+	output->state_pending.output = output;
+
+	output->state_pending.src_x = 0;
+	output->state_pending.src_y = 0;
+	output->state_pending.src_w = output->base.width;
+	output->state_pending.src_h = output->base.height;
+
+	output->state_pending.dest_x = 0;
+	output->state_pending.dest_y = 0;
+	output->state_pending.dest_w = output->base.width;
+	output->state_pending.dest_h = output->base.height;
 
 	pixman_region32_subtract(&c->primary_plane.damage,
 				 &c->primary_plane.damage, damage);
@@ -718,18 +749,33 @@ drm_output_repaint(struct weston_output *output_base,
 	if (output->disable_pending || output->destroy_pending)
 		return -1;
 
-	assert(!output->fb_last);
-	assert(!output->fb_pending);
+	assert(!output->state_last.fb);
+	assert(!output->state_pending.fb);
 
 	drm_output_render(output, damage);
-	if (!output->fb_pending)
+	if (!output->state_pending.fb)
 		return -1;
 
+	/* The legacy SetCrtc API doesn't allow us to do scaling, and the
+	 * legacy PageFlip API doesn't allow us to do clipping either. */
+	assert(output->state_pending.src_x == 0);
+	assert(output->state_pending.src_y == 0);
+	assert(output->state_pending.src_w ==
+		(unsigned int) output->base.width);
+	assert(output->state_pending.src_h ==
+		(unsigned int) output->base.height);
+	assert(output->state_pending.dest_x == 0);
+	assert(output->state_pending.dest_y == 0);
+	assert(output->state_pending.dest_w ==
+		(unsigned int) output->base.width);
+	assert(output->state_pending.dest_h ==
+		(unsigned int) output->base.height);
+
 	mode = container_of(output->base.current_mode, struct drm_mode, base);
-	if (!output->fb_current ||
-	    output->fb_current->stride != output->fb_pending->stride) {
+	if (!output->state_cur.fb ||
+	    output->state_cur.fb->stride != output->state_pending.fb->stride) {
 		ret = drmModeSetCrtc(backend->drm.fd, output->crtc_id,
-				     output->fb_pending->fb_id, 0, 0,
+				     output->state_pending.fb->fb_id, 0, 0,
 				     &output->connector_id, 1,
 				     &mode->mode_info);
 		if (ret) {
@@ -740,15 +786,15 @@ drm_output_repaint(struct weston_output *output_base,
 	}
 
 	if (drmModePageFlip(backend->drm.fd, output->crtc_id,
-			    output->fb_pending->fb_id,
+			    output->state_pending.fb->fb_id,
 			    DRM_MODE_PAGE_FLIP_EVENT, output) < 0) {
 		weston_log("queueing pageflip failed: %m\n");
 		goto err_pageflip;
 	}
 
-	output->fb_last = output->fb_current;
-	output->fb_current = output->fb_pending;
-	output->fb_pending = NULL;
+	output->state_last = output->state_cur;
+	output->state_cur = output->state_pending;
+	memset(&output->state_pending, 0, sizeof(output->state_pending));
 
 	output->page_flip_pending = 1;
 
@@ -815,9 +861,9 @@ drm_output_repaint(struct weston_output *output_base,
 
 err_pageflip:
 	output->cursor_view = NULL;
-	if (output->fb_pending) {
-		drm_output_release_fb(output, output->fb_pending);
-		output->fb_pending = NULL;
+	if (output->state_pending.fb) {
+		drm_output_release_fb(output, output->state_pending.fb);
+		output->state_pending.fb = NULL;
 	}
 
 	return -1;
@@ -843,10 +889,12 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 	if (output->disable_pending || output->destroy_pending)
 		return;
 
-	if (!output->fb_current) {
+	if (!output->state_cur.fb) {
 		/* We can't page flip if there's no mode set */
 		goto finish_frame;
 	}
+
+	assert(!!output->state_cur.output == !!output->state_cur.fb);
 
 	/* Try to get current msc and timestamp via instant query */
 	vbl.request.type |= drm_waitvblank_pipe(output);
@@ -877,7 +925,7 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 	/* Immediate query didn't provide valid timestamp.
 	 * Use pageflip fallback.
 	 */
-	fb_id = output->fb_current->fb_id;
+	fb_id = output->state_cur.fb->fb_id;
 
 	if (drmModePageFlip(backend->drm.fd, output->crtc_id, fb_id,
 			    DRM_MODE_PAGE_FLIP_EVENT, output) < 0) {
@@ -946,12 +994,16 @@ page_flip_handler(int fd, unsigned int frame,
 
 	drm_output_update_msc(output, frame);
 
+	assert(!!output->state_last.fb == !!output->state_last.output);
+	assert(!output->state_last.output ||
+	       output->state_last.output == output);
+
 	/* We don't set page_flip_pending on start_repaint_loop, in that case
 	 * we just want to page flip to the current buffer to get an accurate
 	 * timestamp */
 	if (output->page_flip_pending) {
-		drm_output_release_fb(output, output->fb_last);
-		output->fb_last = NULL;
+		drm_output_release_fb(output, output->state_last.fb);
+		memset(&output->state_last, 0, sizeof(output->state_last));
 	}
 
 	output->page_flip_pending = 0;
@@ -1484,10 +1536,10 @@ drm_output_switch_mode(struct weston_output *output_base, struct weston_mode *mo
 		WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED;
 
 	/* reset rendering stuff. (XXX: should wait for pending flips!) */
-	drm_output_release_fb(output, output->fb_last);
-	drm_output_release_fb(output, output->fb_current);
-	drm_output_release_fb(output, output->fb_pending);
-	output->fb_last = output->fb_current = output->fb_pending = NULL;
+	drm_output_release_fb(output, output->state_last.fb);
+	drm_output_release_fb(output, output->state_cur.fb);
+	drm_output_release_fb(output, output->state_pending.fb);
+	output->state_last.fb = output->state_cur.fb = output->state_pending.fb = NULL;
 
 	if (b->use_pixman) {
 		drm_output_fini_pixman(output);
@@ -2953,7 +3005,7 @@ drm_backend_set_modes(struct drm_backend *backend)
 	int ret;
 
 	wl_list_for_each(output, &backend->compositor->output_list, base.link) {
-		if (!output->fb_current) {
+		if (!output->state_cur.fb) {
 			/* If something that would cause the output to
 			 * switch mode happened while in another vt, we
 			 * might not have a current drm_fb. In that case,
@@ -2965,7 +3017,7 @@ drm_backend_set_modes(struct drm_backend *backend)
 
 		drm_mode = (struct drm_mode *) output->base.current_mode;
 		ret = drmModeSetCrtc(backend->drm.fd, output->crtc_id,
-				     output->fb_current->fb_id, 0, 0,
+				     output->state_cur.fb->fb_id, 0, 0,
 				     &output->connector_id, 1,
 				     &drm_mode->mode_info);
 		if (ret < 0) {
@@ -3126,7 +3178,7 @@ recorder_frame_notify(struct wl_listener *listener, void *data)
 	if (!output->recorder)
 		return;
 
-	ret = drmPrimeHandleToFD(b->drm.fd, output->fb_current->handle,
+	ret = drmPrimeHandleToFD(b->drm.fd, output->state_cur.fb->handle,
 				 DRM_CLOEXEC, &fd);
 	if (ret) {
 		weston_log("[libva recorder] "
@@ -3135,7 +3187,7 @@ recorder_frame_notify(struct wl_listener *listener, void *data)
 	}
 
 	ret = vaapi_recorder_frame(output->recorder, fd,
-				   output->fb_current->stride);
+				   output->state_cur.fb->stride);
 	if (ret < 0) {
 		weston_log("[libva recorder] aborted: %m\n");
 		recorder_destroy(output);
