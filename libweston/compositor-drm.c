@@ -152,6 +152,21 @@ struct drm_edid {
 };
 
 /**
+ * Plane state holds the dynamic state for a plane: where it is positioned,
+ * and which buffer it is currently displaying.
+ */
+struct drm_plane_state {
+	struct drm_output *output;
+
+	struct drm_fb *fb;
+
+	int32_t src_x, src_y;
+	uint32_t src_w, src_h;
+	uint32_t dest_x, dest_y;
+	uint32_t dest_w, dest_h;
+};
+
+/**
  * A plane represents one buffer, positioned within a CRTC, and stacked
  * relative to other planes on the same CRTC.
  *
@@ -167,22 +182,19 @@ struct drm_edid {
  * are referred to as 'sprites'.
  */
 struct drm_plane {
-	struct wl_list link;
-
 	struct weston_plane base;
 
-	struct drm_fb *fb_current, *fb_pending, *fb_last;
-	struct drm_output *output;
 	struct drm_backend *backend;
+
+	struct drm_plane_state state_cur;
+	struct drm_plane_state state_pending;
+	struct drm_plane_state state_last;
 
 	uint32_t possible_crtcs;
 	uint32_t plane_id;
 	uint32_t count_formats;
 
-	int32_t src_x, src_y;
-	uint32_t src_w, src_h;
-	uint32_t dest_x, dest_y;
-	uint32_t dest_w, dest_h;
+	struct wl_list link;
 
 	uint32_t formats[];
 };
@@ -721,21 +733,30 @@ drm_output_repaint(struct weston_output *output_base,
 			.request.sequence = 1,
 		};
 
-		/* XXX: Set output much earlier, so we don't attempt to place
-		 *      planes on entirely the wrong output. */
-		if ((!s->fb_current && !s->fb_pending) ||
-		    !drm_plane_crtc_supported(output, s))
+		/* Don't flip anything for another output, or any planes which
+		 * are off and remain off. */
+		if (s->state_pending.output != output &&
+		    !(s->state_pending.output == NULL &&
+		      s->state_cur.output == output))
 			continue;
 
-		if (s->fb_pending && !backend->sprites_hidden)
-			fb_id = s->fb_pending->fb_id;
+		assert(!!s->state_last.output == !!s->state_last.fb);
+		assert(!!s->state_cur.output == !!s->state_cur.fb);
+		assert(!!s->state_pending.output == !!s->state_pending.fb);
+
+		if (s->state_pending.fb && !backend->sprites_hidden)
+			fb_id = s->state_pending.fb->fb_id;
 
 		ret = drmModeSetPlane(backend->drm.fd, s->plane_id,
 				      output->crtc_id, fb_id, flags,
-				      s->dest_x, s->dest_y,
-				      s->dest_w, s->dest_h,
-				      s->src_x, s->src_y,
-				      s->src_w, s->src_h);
+				      s->state_pending.dest_x,
+				      s->state_pending.dest_y,
+				      s->state_pending.dest_w,
+				      s->state_pending.dest_h,
+				      s->state_pending.src_x,
+				      s->state_pending.src_y,
+				      s->state_pending.src_w,
+				      s->state_pending.src_h);
 		if (ret)
 			weston_log("setplane failed: %d: %s\n",
 				ret, strerror(errno));
@@ -753,10 +774,9 @@ drm_output_repaint(struct weston_output *output_base,
 				ret, strerror(errno));
 		}
 
-		s->output = output;
-		s->fb_last = s->fb_current;
-		s->fb_current = s->fb_pending;
-		s->fb_pending = NULL;
+		s->state_last = s->state_cur;
+		s->state_cur = s->state_pending;
+		memset(&s->state_pending, 0, sizeof(s->state_pending));
 		output->vblank_pending = 1;
 	}
 
@@ -859,17 +879,19 @@ vblank_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec,
 	       void *data)
 {
 	struct drm_plane *s = (struct drm_plane *)data;
-	struct drm_output *output = s->output;
+	struct drm_output *output = s->state_last.output;
 	struct timespec ts;
 	uint32_t flags = WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION |
 			 WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK;
 
+	assert(output);
 	drm_output_update_msc(output, frame);
 	output->vblank_pending = 0;
 
-	assert(s->fb_last);
-	drm_output_release_fb(output, s->fb_last);
-	s->fb_last = NULL;
+	assert(s->state_last.fb);
+
+	drm_output_release_fb(output, s->state_last.fb);
+	memset(&s->state_last, 0, sizeof(s->state_last));
 
 	if (!output->page_flip_pending) {
 		ts.tv_sec = sec;
@@ -1004,10 +1026,15 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 		if (!drm_plane_crtc_supported(output, p))
 			continue;
 
-		if (!p->fb_pending) {
-			found = 1;
-			break;
-		}
+		if (p->state_last.output && p->state_last.output != output)
+			continue;
+		if (p->state_cur.output && p->state_cur.output != output)
+			continue;
+		if (p->state_pending.output)
+			continue;
+
+		found = 1;
+		break;
 	}
 
 	/* No sprites available */
@@ -1052,13 +1079,15 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 		return NULL;
 	}
 
-	p->fb_pending = drm_fb_get_from_bo(bo, b, format);
-	if (!p->fb_pending) {
+	p->state_pending.fb = drm_fb_get_from_bo(bo, b, format);
+	if (!p->state_pending.fb) {
 		gbm_bo_destroy(bo);
 		return NULL;
 	}
 
-	drm_fb_set_buffer(p->fb_pending, ev->surface->buffer_ref.buffer);
+	drm_fb_set_buffer(p->state_pending.fb, ev->surface->buffer_ref.buffer);
+
+	p->state_pending.output = output;
 
 	box = pixman_region32_extents(&ev->transform.boundingbox);
 	p->base.x = box->x1;
@@ -1079,10 +1108,10 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 				       output->base.transform,
 				       output->base.current_scale,
 				       *box);
-	p->dest_x = tbox.x1;
-	p->dest_y = tbox.y1;
-	p->dest_w = tbox.x2 - tbox.x1;
-	p->dest_h = tbox.y2 - tbox.y1;
+	p->state_pending.dest_x = tbox.x1;
+	p->state_pending.dest_y = tbox.y1;
+	p->state_pending.dest_w = tbox.x2 - tbox.x1;
+	p->state_pending.dest_h = tbox.y2 - tbox.y1;
 	pixman_region32_fini(&dest_rect);
 
 	pixman_region32_init(&src_rect);
@@ -1119,10 +1148,10 @@ drm_output_prepare_overlay_view(struct drm_output *output,
 				       viewport->buffer.scale,
 				       tbox);
 
-	p->src_x = tbox.x1 << 8;
-	p->src_y = tbox.y1 << 8;
-	p->src_w = (tbox.x2 - tbox.x1) << 8;
-	p->src_h = (tbox.y2 - tbox.y1) << 8;
+	p->state_pending.src_x = tbox.x1 << 8;
+	p->state_pending.src_y = tbox.y1 << 8;
+	p->state_pending.src_w = (tbox.x2 - tbox.x1) << 8;
+	p->state_pending.src_h = (tbox.y2 - tbox.y1) << 8;
 	pixman_region32_fini(&src_rect);
 
 	return &p->base;
@@ -1664,12 +1693,15 @@ drm_plane_destroy(struct drm_plane *plane)
 {
 	drmModeSetPlane(plane->backend->drm.fd, plane->plane_id, 0, 0, 0,
 			0, 0, 0, 0, 0, 0, 0, 0);
-	if (plane->fb_last)
-		drm_output_release_fb(plane->output, plane->fb_last);
-	if (plane->fb_current)
-		drm_output_release_fb(plane->output, plane->fb_current);
-	if (plane->fb_pending)
-		drm_output_release_fb(plane->output, plane->fb_pending);
+	if (plane->state_last.fb)
+		drm_output_release_fb(plane->state_last.output,
+				      plane->state_last.fb);
+	if (plane->state_cur.fb)
+		drm_output_release_fb(plane->state_cur.output,
+				      plane->state_cur.fb);
+	if (plane->state_pending.fb)
+		drm_output_release_fb(plane->state_pending.output,
+				      plane->state_pending.fb);
 	weston_plane_release(&plane->base);
 	wl_list_remove(&plane->link);
 	free(plane);
