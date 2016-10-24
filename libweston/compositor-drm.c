@@ -2770,9 +2770,16 @@ drm_output_disable(struct weston_output *base)
 
 	output->disable_pending = 0;
 
+	assert(!output->state_last.fb);
+	assert(!output->state_last.output);
+	assert(!output->state_pending.fb);
+	assert(!output->state_pending.output);
+
 	weston_log("Disabling output %s\n", output->base.name);
 	drmModeSetCrtc(b->drm.fd, output->crtc_id,
 		       0, 0, 0, 0, 0, NULL);
+	drm_output_release_fb(output->state_cur.fb);
+	memset(&output->state_cur, 0, sizeof(output->state_cur));
 
 	return 0;
 }
