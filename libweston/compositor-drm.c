@@ -855,7 +855,7 @@ drm_output_repaint(struct weston_output *output_base,
 		s->state_last = s->state_cur;
 		s->state_cur = s->state_pending;
 		memset(&s->state_pending, 0, sizeof(s->state_pending));
-		output->vblank_pending = 1;
+		output->vblank_pending++;
 	}
 
 	return 0;
@@ -972,14 +972,16 @@ vblank_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec,
 
 	assert(output);
 	drm_output_update_msc(output, frame);
-	output->vblank_pending = 0;
+	output->vblank_pending--;
+	assert(output->vblank_pending >= 0);
 
 	assert(s->state_last.fb);
+	assert(s->state_last.output == output);
 
 	drm_output_release_fb(output, s->state_last.fb);
 	memset(&s->state_last, 0, sizeof(s->state_last));
 
-	if (!output->page_flip_pending) {
+	if (!output->page_flip_pending && !output->vblank_pending) {
 		ts.tv_sec = sec;
 		ts.tv_nsec = usec * 1000;
 		weston_output_finish_frame(&output->base, &ts, flags);
