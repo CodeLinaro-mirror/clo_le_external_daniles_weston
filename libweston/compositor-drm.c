@@ -796,6 +796,7 @@ drm_output_repaint(struct weston_output *output_base,
 	output->state_cur = output->state_pending;
 	memset(&output->state_pending, 0, sizeof(output->state_pending));
 
+	assert(!output->page_flip_pending);
 	output->page_flip_pending = 1;
 
 	drm_output_set_cursor(output);
@@ -927,11 +928,17 @@ drm_output_start_repaint_loop(struct weston_output *output_base)
 	 */
 	fb_id = output->state_cur.fb->fb_id;
 
+	assert(!output->page_flip_pending);
+	assert(!output->state_last.fb);
+
 	if (drmModePageFlip(backend->drm.fd, output->crtc_id, fb_id,
 			    DRM_MODE_PAGE_FLIP_EVENT, output) < 0) {
 		weston_log("queueing pageflip failed: %m\n");
 		goto finish_frame;
 	}
+
+	output->state_last = output->state_cur;
+	output->page_flip_pending = 1;
 
 	return;
 
@@ -994,19 +1001,19 @@ page_flip_handler(int fd, unsigned int frame,
 
 	drm_output_update_msc(output, frame);
 
-	assert(!!output->state_last.fb == !!output->state_last.output);
+	assert(output->page_flip_pending);
+	output->page_flip_pending = 0;
+
 	assert(!output->state_last.output ||
 	       output->state_last.output == output);
+	assert(!!output->state_last.fb == !!output->state_last.output);
 
-	/* We don't set page_flip_pending on start_repaint_loop, in that case
-	 * we just want to page flip to the current buffer to get an accurate
-	 * timestamp */
-	if (output->page_flip_pending) {
+	/* We can flip the primary plane without changing the buffer, e.g. in
+	 * start_repaint_loop where we just want to page flip to the current
+	 * buffer to get an accurate timestamp */
+	if (output->state_last.fb != output->state_cur.fb)
 		drm_output_release_fb(output, output->state_last.fb);
-		memset(&output->state_last, 0, sizeof(output->state_last));
-	}
-
-	output->page_flip_pending = 0;
+	memset(&output->state_last, 0, sizeof(output->state_last));
 
 	if (output->destroy_pending)
 		drm_output_destroy(&output->base);
