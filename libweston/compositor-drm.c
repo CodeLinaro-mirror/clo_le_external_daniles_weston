@@ -1791,15 +1791,12 @@ drm_plane_destroy(struct drm_plane *plane)
 {
 	drmModeSetPlane(plane->backend->drm.fd, plane->plane_id, 0, 0, 0,
 			0, 0, 0, 0, 0, 0, 0, 0);
-	if (plane->state_last.fb)
-		drm_output_release_fb(plane->state_last.output,
-				      plane->state_last.fb);
-	if (plane->state_cur.fb)
-		drm_output_release_fb(plane->state_cur.output,
-				      plane->state_cur.fb);
-	if (plane->state_pending.fb)
-		drm_output_release_fb(plane->state_pending.output,
-				      plane->state_pending.fb);
+	drm_output_release_fb(plane->state_last.output,
+			      plane->state_last.fb);
+	drm_output_release_fb(plane->state_cur.output,
+			      plane->state_cur.fb);
+	drm_output_release_fb(plane->state_pending.output,
+			      plane->state_pending.fb);
 	weston_plane_release(&plane->base);
 	wl_list_remove(&plane->link);
 	free(plane);
