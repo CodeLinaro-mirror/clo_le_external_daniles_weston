@@ -479,15 +479,24 @@ drm_output_release_fb(struct drm_output *output, struct drm_fb *fb)
 	if (!fb)
 		return;
 
-	if (fb->map &&
-            (fb != output->dumb[0] && fb != output->dumb[1])) {
-		drm_fb_destroy_dumb(fb);
+	if (fb->map) {
+		bool dumb_buf_from_pixman = false;
+		unsigned int i;
+
+		assert(!fb->bo);
+		for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
+			if (fb == output->dumb[i]) {
+				dumb_buf_from_pixman = true;
+				break;
+			}
+		}
+
+		assert(dumb_buf_from_pixman);
 	} else if (fb->bo) {
 		if (fb->is_client_buffer)
 			gbm_bo_destroy(fb->bo);
 		else
-			gbm_surface_release_buffer(output->gbm_surface,
-						   fb->bo);
+			gbm_surface_release_buffer(output->gbm_surface, fb->bo);
 	}
 }
 
