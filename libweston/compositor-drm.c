@@ -139,6 +139,8 @@ enum drm_fb_type {
 struct drm_fb {
 	enum drm_fb_type type;
 
+	int refcnt;
+
 	uint32_t fb_id, stride, handle, size;
 	int width, height;
 	int fd;
@@ -301,6 +303,8 @@ drm_fb_create_dumb(struct drm_backend *b, int width, int height,
 	if (!fb)
 		return NULL;
 
+	fb->refcnt = 1;
+
 	switch (format) {
 		case GBM_FORMAT_XRGB8888:
 			bpp = 32;
@@ -381,6 +385,13 @@ err_fb:
 }
 
 static struct drm_fb *
+drm_fb_ref(struct drm_fb *fb)
+{
+	fb->refcnt++;
+	return fb;
+}
+
+static struct drm_fb *
 drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 		   uint32_t format, enum drm_fb_type type)
 {
@@ -389,13 +400,14 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 	int ret;
 
 	if (fb)
-		return fb;
+		return drm_fb_ref(fb);
 
 	fb = zalloc(sizeof *fb);
 	if (fb == NULL)
 		return NULL;
 
 	fb->type = type;
+	fb->refcnt = 1;
 	fb->bo = bo;
 
 	fb->width = gbm_bo_get_width(bo);
@@ -459,6 +471,10 @@ static void
 drm_fb_unref(struct drm_fb *fb)
 {
 	if (!fb)
+		return;
+
+	assert(fb->refcnt > 0);
+	if (--fb->refcnt > 0)
 		return;
 
 	switch (fb->type) {
