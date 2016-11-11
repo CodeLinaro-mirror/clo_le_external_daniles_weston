@@ -23,6 +23,7 @@ BACKEND=${BACKEND:-headless-backend.so}
 MODDIR=$abs_builddir/.libs
 
 SHELL_PLUGIN=$MODDIR/desktop-shell.so
+TEST_SHELL_PLUGIN=$MODDIR/weston-test-desktop-shell.so
 TEST_PLUGIN=$MODDIR/weston-test.so
 XWAYLAND_PLUGIN=$MODDIR/xwayland.so
 
@@ -78,6 +79,20 @@ case $TEST_FILE in
 			--modules=$TEST_PLUGIN \
 			--log="$SERVERLOG" \
 			$($abs_builddir/$TESTNAME --params) \
+			&> "$OUTLOG"
+		;;
+	text.weston)
+		set -x
+		WESTON_BUILD_DIR=$abs_builddir \
+		WESTON_TEST_REFERENCE_PATH=$abs_top_srcdir/tests/reference \
+		WESTON_TEST_CLIENT_PATH=$abs_builddir/$TEST_FILE \
+		$WESTON --backend=$MODDIR/$BACKEND \
+			${CONFIG} \
+			--shell=$TEST_SHELL_PLUGIN \
+			--socket=test-${TEST_NAME} \
+			--modules=$TEST_PLUGIN,$XWAYLAND_PLUGIN \
+			--log="$SERVERLOG" \
+			$($abs_builddir/$TEST_FILE --params) \
 			&> "$OUTLOG"
 		;;
 	*)

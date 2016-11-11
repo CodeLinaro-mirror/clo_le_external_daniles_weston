@@ -53,6 +53,7 @@ struct desktest_shell {
 	struct weston_view *background_view;
 	struct weston_layer layer;
 	struct weston_view *view;
+	struct text_backend *text_backend;
 };
 
 static void
@@ -214,7 +215,14 @@ module_init(struct weston_compositor *ec,
 	if (dts->desktop == NULL)
 		goto out_view;
 
+	dts->text_backend = text_backend_init(ec);
+	if (dts->text_backend == NULL)
+		goto out_desktop;
+
 	return 0;
+
+out_desktop:
+	weston_desktop_destroy(dts->desktop);
 
 out_view:
 	weston_view_destroy(dts->background_view);
