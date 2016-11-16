@@ -3155,8 +3155,7 @@ drm_get_prop(int fd, drmModeConnectorPtr connector, const char *name)
 static void
 drm_set_dpms(struct weston_output *output_base, enum dpms_enum level)
 {
-	struct drm_output *output =
-		container_of(output_base, struct drm_output, base);
+	struct drm_output *output = to_drm_output(output_base);
 	int ret;
 
 
