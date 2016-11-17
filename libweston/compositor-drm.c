@@ -251,7 +251,7 @@ struct drm_fb {
 
 	int refcnt;
 
-	uint32_t fb_id, stride, handle, size;
+	uint32_t fb_id, stride, handle, size, format;
 	int width, height;
 	int fd;
 	struct weston_buffer_reference buffer_ref;
@@ -927,6 +927,7 @@ drm_fb_create_dumb(struct drm_backend *b, int width, int height,
 	fb->size = create_arg.size;
 	fb->width = width;
 	fb->height = height;
+	fb->format = format;
 	fb->fd = b->drm.fd;
 
 	ret = -1;
@@ -1009,6 +1010,7 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 	fb->height = gbm_bo_get_height(bo);
 	fb->stride = gbm_bo_get_stride(bo);
 	fb->handle = gbm_bo_get_handle(bo).u32;
+	fb->format = format;
 	fb->size = fb->stride * fb->height;
 	fb->fd = backend->drm.fd;
 
