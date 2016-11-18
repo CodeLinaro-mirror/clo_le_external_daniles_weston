@@ -845,6 +845,35 @@ drm_plane_crtc_supported(struct drm_output *output, struct drm_plane *plane)
 	return !!(plane->possible_crtcs & (1 << output->pipe));
 }
 
+static bool
+get_depth_bpp(uint32_t format, uint32_t *bpp, uint32_t *depth)
+{
+	switch (format) {
+		case GBM_FORMAT_XRGB2101010:
+			*bpp = 32;
+			*depth = 30;
+			return true;
+		case GBM_FORMAT_XRGB8888:
+			*bpp = 32;
+			*depth = 24;
+			return true;
+		case GBM_FORMAT_ARGB8888:
+			*bpp = 32;
+			*depth = 32;
+			return true;
+		case GBM_FORMAT_RGB565:
+			*bpp = 16;
+			*depth = 16;
+			return true;
+		case GBM_FORMAT_XRGB1555:
+			*bpp = 16;
+			*depth = 15;
+			return true;
+		default:
+			return false;
+	}
+}
+
 static void
 drm_fb_destroy(struct drm_fb *fb)
 {
@@ -900,17 +929,8 @@ drm_fb_create_dumb(struct drm_backend *b, int width, int height,
 
 	fb->refcnt = 1;
 
-	switch (format) {
-		case GBM_FORMAT_XRGB8888:
-			bpp = 32;
-			depth = 24;
-			break;
-		case GBM_FORMAT_RGB565:
-			bpp = depth = 16;
-			break;
-		default:
-			return NULL;
-	}
+	if (!get_depth_bpp(format, &bpp, &depth))
+		return NULL;
 
 	memset(&create_arg, 0, sizeof create_arg);
 	create_arg.bpp = bpp;
