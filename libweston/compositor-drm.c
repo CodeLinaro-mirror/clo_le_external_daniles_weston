@@ -876,6 +876,47 @@ get_depth_bpp(uint32_t format, uint32_t *bpp, uint32_t *depth)
 	}
 }
 
+static uint32_t
+get_opaque_format(uint32_t format)
+{
+	switch (format) {
+	case DRM_FORMAT_ARGB4444:
+        	return DRM_FORMAT_XRGB4444;
+	case DRM_FORMAT_ABGR4444:
+        	return DRM_FORMAT_XBGR4444;
+	case DRM_FORMAT_RGBA4444:
+        	return DRM_FORMAT_RGBX4444;
+	case DRM_FORMAT_BGRA4444:
+        	return DRM_FORMAT_BGRX4444;
+	case DRM_FORMAT_ARGB1555:
+        	return DRM_FORMAT_XRGB1555;
+	case DRM_FORMAT_ABGR1555:
+        	return DRM_FORMAT_XBGR1555;
+	case DRM_FORMAT_RGBA5551:
+        	return DRM_FORMAT_RGBX5551;
+	case DRM_FORMAT_BGRA5551:
+        	return DRM_FORMAT_BGRX5551;
+	case DRM_FORMAT_ARGB8888:
+        	return DRM_FORMAT_XRGB8888;
+	case DRM_FORMAT_ABGR8888:
+        	return DRM_FORMAT_XBGR8888;
+	case DRM_FORMAT_RGBA8888:
+        	return DRM_FORMAT_RGBX8888;
+	case DRM_FORMAT_BGRA8888:
+        	return DRM_FORMAT_BGRX8888;
+	case DRM_FORMAT_ARGB2101010:
+        	return DRM_FORMAT_XBGR2101010;
+	case DRM_FORMAT_ABGR2101010:
+        	return DRM_FORMAT_XBGR2101010;
+	case DRM_FORMAT_RGBA1010102:
+        	return DRM_FORMAT_RGBX1010102;
+	case DRM_FORMAT_BGRA1010102:
+        	return DRM_FORMAT_BGRX1010102;
+	default:
+        	return format;
+	}
+}
+
 static void
 drm_fb_destroy(struct drm_fb *fb)
 {
@@ -1015,7 +1056,7 @@ drm_fb_ref(struct drm_fb *fb)
 
 static struct drm_fb *
 drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
-		   uint32_t format, enum drm_fb_type type)
+		   bool is_opaque, enum drm_fb_type type)
 {
 	struct drm_fb *fb = gbm_bo_get_user_data(bo);
 
@@ -1034,9 +1075,14 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 	fb->height = gbm_bo_get_height(bo);
 	fb->strides[0] = gbm_bo_get_stride(bo);
 	fb->handles[0] = gbm_bo_get_handle(bo).u32;
-	fb->format = format;
+	fb->format = gbm_bo_get_format(bo);
 	fb->size = fb->strides[0] * fb->height;
 	fb->fd = backend->drm.fd;
+
+	if (is_opaque)
+		fb->format = get_opaque_format(fb->format);
+	else
+		fb->format = fb->format;
 
 	if (backend->min_width > fb->width ||
 	    fb->width > backend->max_width ||
@@ -1284,35 +1330,6 @@ drm_plane_state_coords_for_view(struct drm_plane_state *state,
 	pixman_region32_fini(&src_rect);
 }
 
-static uint32_t
-drm_output_check_plane_format(struct drm_plane *plane, struct weston_view *ev,
-			      struct gbm_bo *bo)
-{
-	uint32_t i, format;
-
-	format = gbm_bo_get_format(bo);
-
-	if (format == GBM_FORMAT_ARGB8888) {
-		pixman_region32_t r;
-
-		pixman_region32_init_rect(&r, 0, 0,
-					  ev->surface->width,
-					  ev->surface->height);
-		pixman_region32_subtract(&r, &r, &ev->surface->opaque);
-
-		if (!pixman_region32_not_empty(&r))
-			format = GBM_FORMAT_XRGB8888;
-
-		pixman_region32_fini(&r);
-	}
-
-	for (i = 0; i < plane->count_formats; i++)
-		if (plane->formats[i] == format)
-			return format;
-
-	return 0;
-}
-
 static struct drm_fb *
 drm_plane_state_fb_for_view(struct drm_plane_state *state,
 			    struct weston_view *ev)
@@ -1322,7 +1339,8 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 	struct weston_buffer *buffer = ev->surface->buffer_ref.buffer;
 	struct linux_dmabuf_buffer *dmabuf;
 	struct gbm_bo *bo;
-	uint32_t format;
+	bool is_opaque = false;
+	unsigned int i;
 
 	/* Don't import buffers which span multiple outputs. */
 	if (ev->output_mask != (1u << output->base.id))
@@ -1373,20 +1391,38 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 	if (!bo)
 		goto err;
 
-	format = drm_output_check_plane_format(state->plane, ev, bo);
-	if (format == 0)
-		goto err_bo;
+	/* See if we can actually just address this surface as fully opaque. */
+	if (pixman_region32_not_empty(&ev->surface->opaque)) {
+		pixman_region32_t r;
+		pixman_region32_init_rect(&r, 0, 0,
+					  ev->surface->width,
+					  ev->surface->height);
+		pixman_region32_subtract(&r, &r, &ev->surface->opaque);
+		if (!pixman_region32_not_empty(&r))
+			is_opaque = true;
+		pixman_region32_fini(&r);
+	}
 
-	state->fb = drm_fb_get_from_bo(bo, b, format, BUFFER_CLIENT);
-	if (!state->fb)
-		goto err_bo;
+	state->fb = drm_fb_get_from_bo(bo, b, is_opaque, BUFFER_CLIENT);
+	if (!state->fb) {
+		gbm_bo_destroy(bo);
+		goto err;
+	}
 
 	drm_fb_set_buffer(state->fb, buffer);
 
+	for (i = 0; i < state->plane->count_formats; i++) {
+		if (state->plane->formats[i] == state->fb->format)
+			break;
+	}
+	if (i == state->plane->count_formats)
+		goto err_fb;
+
 	return state->fb;
 
-err_bo:
-	gbm_bo_destroy(bo);
+err_fb:
+	drm_fb_unref(state->fb);
+	state->fb = NULL;
 err:
 	return NULL;
 }
@@ -1648,7 +1684,7 @@ drm_output_render_gl(struct drm_output *output, pixman_region32_t *damage)
 		return NULL;
 	}
 
-	ret = drm_fb_get_from_bo(bo, b, output->gbm_format, BUFFER_GBM_SURFACE);
+	ret = drm_fb_get_from_bo(bo, b, false, BUFFER_GBM_SURFACE);
 	if (!ret) {
 		weston_log("failed to get drm_fb for bo\n");
 		gbm_surface_release_buffer(output->gbm_surface, bo);
@@ -3425,8 +3461,7 @@ drm_output_init_cursor_egl(struct drm_output *output, struct drm_backend *b)
 			goto err;
 
 		output->gbm_cursor_fb[i] =
-			drm_fb_get_from_bo(bo, b, GBM_FORMAT_ARGB8888,
-					   BUFFER_CURSOR);
+			drm_fb_get_from_bo(bo, b, false, BUFFER_CURSOR);
 		if (!output->gbm_cursor_fb[i]) {
 			gbm_bo_destroy(bo);
 			goto err;
