@@ -151,7 +151,12 @@ if get_option('backend_drm')
 	]
 
 	if get_option('renderer_gl')
-		deps_drm += dependency('gbm')
+		dep_gbm = dependency('gbm')
+		# XXX: Will be 17.1 ... ?
+		if dep_gbm.version().version_compare('>= 13.1')
+			config_h.set('HAVE_GBM_MODIFIERS', '1')
+		endif
+		deps_drm += dep_gbm
 	endif
 
 	if get_option('backend_drm_screencast_vaapi')
