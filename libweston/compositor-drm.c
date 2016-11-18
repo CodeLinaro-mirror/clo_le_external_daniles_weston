@@ -1091,6 +1091,7 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 		   bool is_opaque, enum drm_fb_type type)
 {
 	struct drm_fb *fb = gbm_bo_get_user_data(bo);
+	int i;
 
 	if (fb)
 		return drm_fb_ref(fb);
@@ -1103,12 +1104,20 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 	fb->refcnt = 1;
 	fb->bo = bo;
 
+	fb->modifier = gbm_bo_get_modifier(bo);
 	fb->width = gbm_bo_get_width(bo);
 	fb->height = gbm_bo_get_height(bo);
-	fb->strides[0] = gbm_bo_get_stride(bo);
-	fb->handles[0] = gbm_bo_get_handle(bo).u32;
 	fb->format = pixel_format_get_info(gbm_bo_get_format(bo));
-	fb->size = fb->strides[0] * fb->height;
+	fb->size = 0;
+
+	weston_log("modifier: 0x%lx\n", fb->modifier);
+
+	for (i = 0; i < gbm_bo_get_plane_count(bo); i++) {
+		fb->strides[i] = gbm_bo_get_stride_for_plane(bo, i);
+		fb->handles[i] = gbm_bo_get_handle_for_plane(bo, i).u32;
+		fb->offsets[i] = gbm_bo_get_offset(bo, i);
+	}
+
 	fb->fd = backend->drm.fd;
 
 	if (!fb->format) {
@@ -3707,13 +3716,17 @@ drm_output_init_egl(struct drm_output *output, struct drm_backend *b)
 		fallback_format_for(output->gbm_format),
 	};
 	int n_formats = 1;
+	struct weston_mode *mode = output->base.current_mode;
+	uint64_t mods;
 
-	output->gbm_surface = gbm_surface_create(b->gbm,
-					     output->base.current_mode->width,
-					     output->base.current_mode->height,
-					     format[0],
-					     GBM_BO_USE_SCANOUT |
-					     GBM_BO_USE_RENDERING);
+	/* XXX: hey krh, where's my KMS modifier query API */
+	mods = I915_FORMAT_MOD_Y_TILED;
+	output->gbm_surface =
+		gbm_surface_create_with_modifiers(b->gbm,
+						  mode->width,
+						  mode->height,
+						  format[0],
+						  &mods, 1);
 	if (!output->gbm_surface) {
 		weston_log("failed to create gbm surface\n");
 		return -1;
