@@ -240,6 +240,7 @@ struct drm_mode {
 enum drm_fb_type {
 	BUFFER_INVALID = 0, /**< never used */
 	BUFFER_CLIENT, /**< directly sourced from client */
+	BUFFER_DMABUF, /**< imported from linux_dmabuf client */
 	BUFFER_PIXMAN_DUMB, /**< internal Pixman rendering */
 	BUFFER_GBM_SURFACE, /**< internal EGL rendering */
 	BUFFER_CURSOR, /**< internal cursor buffer */
@@ -1054,6 +1055,76 @@ drm_fb_ref(struct drm_fb *fb)
 	return fb;
 }
 
+static void
+drm_fb_destroy_dmabuf(struct drm_fb *fb)
+{
+	unsigned int i;
+
+	/* Unlike GBM buffers, where destroying the BO also closes the GEM
+	 * handle, we fully control the handle lifetime for dmabuf buffers. */
+	for (i = 0; i < ARRAY_LENGTH(fb->handles); i++) {
+		struct drm_gem_close gem_close = { .handle = fb->handles[i] };
+		if (!gem_close.handle)
+			continue;
+		(void) drmIoctl(fb->fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
+	}
+
+	drm_fb_destroy(fb);
+}
+
+static struct drm_fb *
+drm_fb_get_from_dmabuf(struct linux_dmabuf_buffer *dmabuf,
+		       struct drm_backend *backend, bool is_opaque)
+{
+	struct drm_fb *fb;
+	int i, ret;
+
+	fb = zalloc(sizeof *fb);
+	if (fb == NULL)
+		return NULL;
+
+	fb->refcnt = 1;
+	fb->type = BUFFER_DMABUF;
+
+	fb->width = dmabuf->attributes.width;
+	fb->height = dmabuf->attributes.height;
+	memcpy(fb->strides, dmabuf->attributes.stride, sizeof(fb->strides));
+	memcpy(fb->offsets, dmabuf->attributes.offset, sizeof(fb->offsets));
+	fb->format = dmabuf->attributes.format;
+	fb->size = 0;
+	fb->fd = backend->drm.fd;
+
+	if (is_opaque)
+		fb->format = get_opaque_format(fb->format);
+
+	if (backend->min_width > fb->width ||
+	    fb->width > backend->max_width ||
+	    backend->min_height > fb->height ||
+	    fb->height > backend->max_height) {
+		weston_log("bo geometry out of bounds\n");
+		goto err_free;
+	}
+
+	for (i = 0; i < dmabuf->attributes.n_planes; i++) {
+		ret = drmPrimeFDToHandle(backend->drm.fd,
+					 dmabuf->attributes.fd[i],
+				 	 &fb->handles[i]);
+		if (ret)
+			goto err_free;
+	}
+
+	if (drm_fb_addfb(fb) != 0) {
+		weston_log("failed to create kms fb: %m\n");
+		goto err_free;
+	}
+
+	return fb;
+
+err_free:
+	drm_fb_destroy_dmabuf(fb);
+	return NULL;
+}
+
 static struct drm_fb *
 drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 		   bool is_opaque, enum drm_fb_type type)
@@ -1081,8 +1152,6 @@ drm_fb_get_from_bo(struct gbm_bo *bo, struct drm_backend *backend,
 
 	if (is_opaque)
 		fb->format = get_opaque_format(fb->format);
-	else
-		fb->format = fb->format;
 
 	if (backend->min_width > fb->width ||
 	    fb->width > backend->max_width ||
@@ -1133,6 +1202,9 @@ drm_fb_unref(struct drm_fb *fb)
 		break;
 	case BUFFER_GBM_SURFACE:
 		gbm_surface_release_buffer(fb->gbm_surface, fb->bo);
+		break;
+	case BUFFER_DMABUF:
+		drm_fb_destroy_dmabuf(fb);
 		break;
 	default:
 		assert(NULL);
@@ -1338,7 +1410,6 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 	struct drm_backend *b = to_drm_backend(output->base.compositor);
 	struct weston_buffer *buffer = ev->surface->buffer_ref.buffer;
 	struct linux_dmabuf_buffer *dmabuf;
-	struct gbm_bo *bo;
 	bool is_opaque = false;
 	unsigned int i;
 
@@ -1349,46 +1420,10 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 	if (ev->alpha != 1.0f)
 		goto err;
 
-	/* We use GBM to import buffers. */
-	if (b->gbm == NULL)
-		goto err;
-
 	if (!buffer)
 		goto err;
 
 	if (wl_shm_buffer_get(buffer->resource))
-		goto err;
-
-	if ((dmabuf = linux_dmabuf_buffer_get(buffer->resource))) {
-#ifdef HAVE_GBM_FD_IMPORT
-		/* XXX: TODO:
-		 *
-		 * Use AddFB2 directly, do not go via GBM.
-		 * Add support for multiplanar formats.
-		 * Both require refactoring in the DRM-backend to
-		 * support a mix of gbm_bos and drmfbs.
-		 */
-		struct gbm_import_fd_data gbm_dmabuf = {
-			.fd     = dmabuf->attributes.fd[0],
-			.width  = dmabuf->attributes.width,
-			.height = dmabuf->attributes.height,
-			.stride = dmabuf->attributes.stride[0],
-			.format = dmabuf->attributes.format
-		};
-
-		if (dmabuf->attributes.n_planes != 1 || dmabuf->attributes.offset[0] != 0)
-			goto err;
-
-		bo = gbm_bo_import(b->gbm, GBM_BO_IMPORT_FD, &gbm_dmabuf,
-				   GBM_BO_USE_SCANOUT);
-#else
-		goto err;
-#endif
-	} else {
-		bo = gbm_bo_import(b->gbm, GBM_BO_IMPORT_WL_BUFFER,
-				   buffer->resource, GBM_BO_USE_SCANOUT);
-	}
-	if (!bo)
 		goto err;
 
 	/* See if we can actually just address this surface as fully opaque. */
@@ -1403,13 +1438,28 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 		pixman_region32_fini(&r);
 	}
 
-	state->fb = drm_fb_get_from_bo(bo, b, is_opaque, BUFFER_CLIENT);
-	if (!state->fb) {
-		gbm_bo_destroy(bo);
-		goto err;
-	}
+	dmabuf = linux_dmabuf_buffer_get(buffer->resource);
+	if (dmabuf) {
+		state->fb = drm_fb_get_from_dmabuf(dmabuf, b, is_opaque);
+		if (!state->fb)
+			goto err;
+	} else {
+		struct gbm_bo *bo;
 
-	drm_fb_set_buffer(state->fb, buffer);
+		if (!b->gbm)
+			goto err;
+
+		bo = gbm_bo_import(b->gbm, GBM_BO_IMPORT_WL_BUFFER,
+				   buffer->resource, GBM_BO_USE_SCANOUT);
+		if (!bo)
+			goto err;
+
+		state->fb = drm_fb_get_from_bo(bo, b, is_opaque, BUFFER_CLIENT);
+		if (!state->fb) {
+			gbm_bo_destroy(bo);
+			goto err;
+		}
+	}
 
 	for (i = 0; i < state->plane->count_formats; i++) {
 		if (state->plane->formats[i] == state->fb->format)
@@ -1417,6 +1467,8 @@ drm_plane_state_fb_for_view(struct drm_plane_state *state,
 	}
 	if (i == state->plane->count_formats)
 		goto err_fb;
+
+	drm_fb_set_buffer(state->fb, buffer);
 
 	return state->fb;
 
