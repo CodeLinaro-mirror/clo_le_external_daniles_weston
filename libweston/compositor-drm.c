@@ -1584,6 +1584,8 @@ drm_output_update_complete(struct drm_output *output, uint32_t flags,
 	wl_list_for_each(ps, &output->state_cur->plane_list, link)
 		ps->complete = true;
 
+	weston_log("[%d,%d] update complete\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale);
+
 	drm_output_state_free(output->state_last);
 	output->state_last = NULL;
 
@@ -1724,21 +1726,29 @@ drm_output_prepare_scanout_view(struct drm_output_state *output_state,
 	     state->src_h != state->dest_h << 16))
 		goto err;
 
-	if (mode == DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY)
+	if (mode == DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY) {
+		weston_log("[%d,%d NO-TEST] maybe promoted %d x %d surface to scanout\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, state->dest_w, state->dest_h);
 		return state;
+	}
 
 	ret = drm_output_apply_state(output_state, mode);
-	if (ret != 0)
+	if (ret != 0) {
+		weston_log("[%d,%d] couldn't promote %d x %d surface to scanout; failed test\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, state->dest_w, state->dest_h);
 		goto err;
+	}
+
+	weston_log("[%d,%d] promoted %d x %d surface to scanout after test\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, state->dest_w, state->dest_h);
 
 	return state;
 
 err:
+	weston_log("[%d,%d] (%d,%d @%d,%d) not scanout candidate; putting state back\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, state->dest_w, state->dest_h, state->dest_x, state->dest_y);
 	drm_plane_state_free(state, false);
 	if (state_old) {
 		wl_list_insert(&output_state->plane_list, &state_old->link);
 		state_old->output_state = output_state;
 	}
+	weston_log("[%d,%d] not scanout candidate; DONE putting state back\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale);
 	return NULL;
 }
 
@@ -1811,8 +1821,10 @@ drm_output_render(struct drm_output *output, pixman_region32_t *damage)
 						   output->scanout_plane);
 	if (scanout_state->fb &&
 	    scanout_state->fb->type != BUFFER_GBM_SURFACE &&
-	    scanout_state->fb->type != BUFFER_PIXMAN_DUMB)
+	    scanout_state->fb->type != BUFFER_PIXMAN_DUMB) {
+		weston_log("[%d,%d] not rendering; have client buffer %d on scanout\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, scanout_state->fb->fb_id);
 		return;
+	}
 
 	if (!pixman_region32_not_empty(damage) &&
 	    scanout_plane->state_cur->fb &&
@@ -1823,6 +1835,7 @@ drm_output_render(struct drm_output *output, pixman_region32_t *damage)
 	    scanout_plane->state_cur->fb->height ==
 		output->base.current_mode->height) {
 		fb = drm_fb_ref(scanout_plane->state_cur->fb);
+		weston_log("[%d,%d] reusing fb %d\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, fb->fb_id);
 	} else if (b->use_pixman) {
 		fb = drm_output_render_pixman(output, damage);
 	} else {
@@ -1830,6 +1843,7 @@ drm_output_render(struct drm_output *output, pixman_region32_t *damage)
 	}
 
 	if (!fb) {
+		weston_log("[%d,%d] couldn't get FB during repaint!\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale);
 		drm_plane_state_put_back(scanout_state);
 		return;
 	}
@@ -1848,6 +1862,8 @@ drm_output_render(struct drm_output *output, pixman_region32_t *damage)
 	scanout_state->dest_w = scanout_state->src_w >> 16;
 	scanout_state->dest_h = scanout_state->src_h >> 16;
 
+	weston_log("[%d,%d] rendered %d x %d fb: %d\n", scanout_state->dest_w, scanout_state->dest_h, scanout_state->dest_w,
+		   scanout_state->dest_h, fb->fb_id);
 
 	pixman_region32_subtract(&c->primary_plane.damage,
 				 &c->primary_plane.damage, damage);
@@ -2192,6 +2208,8 @@ drm_output_apply_state_atomic(struct drm_output_state *state,
 		ret |= plane_add_prop(req, plane, WDRM_PLANE_CRTC_H,
 				      plane_state->dest_h);
 
+		weston_log("[%d,%d (plane type %d)] (%d,%d) -> (%d,%d) at (%d,%d)\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, plane->type, plane_state->src_w >> 16, plane_state->src_h >> 16, plane_state->dest_w, plane_state->dest_h, plane_state->dest_x, plane_state->dest_y);
+
 		if (ret != 0) {
 			weston_log("couldn't set plane state\n");
 			goto err;
@@ -2488,6 +2506,8 @@ drm_output_prepare_overlay_view(struct drm_output_state *output_state,
 			continue;
 		}
 
+		weston_log("[%d,%d] maybe promoted %d x %d surface to overlay at (%d, %d)\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, state->dest_w, state->dest_h, state->dest_x, state->dest_y);
+
 		/* In planes-only mode, we don't have an incremental state to
 		 * test against, so we just hope it'll work. */
 		if (mode == DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY)
@@ -2718,8 +2738,9 @@ drm_output_propose_state(struct weston_output *output_base,
 			output->scanout_plane->state_cur->fb;
 		if ((scanout_fb->type == BUFFER_GBM_SURFACE ||
 		     scanout_fb->type == BUFFER_PIXMAN_DUMB) &&
-		    scanout_fb->width == output_base->current_mode->width &&
-		    scanout_fb->height == output_base->current_mode->height) {
+		    scanout_fb->width == output_base->width * output_base->current_scale &&
+		    scanout_fb->height == output_base->height * output_base->current_scale) {
+			weston_log("[%d,%d] can duplicate FB\n", output_base->width * output_base->current_scale, output_base->height * output_base->current_scale);
 			planes_ok = true;
 			duplicate_renderer = true;
 		}
@@ -2729,9 +2750,10 @@ drm_output_propose_state(struct weston_output *output_base,
 	assert(!output->state_pending);
 	state = drm_output_state_duplicate(output->state_cur,
 					   DRM_OUTPUT_STATE_CLEAR_PLANES);
-	if (!planes_ok)
+	if (!planes_ok) {
+		weston_log("[%d,%d] planes NOT ok!\n", output_base->width * output_base->current_scale, output_base->height * output_base->current_scale);
 		return state;
-
+	}
 	if (duplicate_renderer)
 		drm_plane_state_duplicate(state,
 					  output->scanout_plane->state_cur);
@@ -2760,8 +2782,10 @@ drm_output_propose_state(struct weston_output *output_base,
 
 		/* If this view doesn't touch our output at all, there's no
 		 * reason to do anything with it. */
-		if (!(ev->output_mask & (1u << output->base.id)))
+		if (!(ev->output_mask & (1u << output->base.id))) {
+			weston_log("[%d,%d] surface at [%d,%d] not for us\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, (int)ev->geometry.x, (int)ev->geometry.y);
 			continue;
+		}
 
 		/* We only assign planes to views which are exclusively present
 		 * on our output. */
@@ -2821,12 +2845,15 @@ drm_output_propose_state(struct weston_output *output_base,
 
 	/* Check to see if this state will actually work. */
 	ret = drm_output_apply_state(state, DRM_OUTPUT_APPLY_STATE_TEST);
-	if (ret != 0)
+	if (ret != 0) {
+		weston_log("[%d,%d] testing plane-only config failed (mode %d)\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, mode);
 		goto err;
+	}
 
 	return state;
 
 err:
+	weston_log("[%d,%d] couldn't generate state in mode %d\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, mode);
 	pixman_region32_fini(&renderer_region);
 	pixman_region32_fini(&occluded_region);
 	drm_output_state_free(state);
@@ -2842,12 +2869,15 @@ drm_assign_planes(struct weston_output *output_base)
 	struct drm_plane_state *plane_state;
 	struct weston_view *ev;
 	struct weston_plane *primary = &output_base->compositor->primary_plane;
+	int i = 0, j = 0, k = 0;
 
 	state = drm_output_propose_state(output_base,
 					 DRM_OUTPUT_PROPOSE_STATE_PLANES_ONLY);
 	if (!state)
 		state = drm_output_propose_state(output_base,
 						 DRM_OUTPUT_PROPOSE_STATE_MIXED);
+	else
+		weston_log("successfully generated plane-only config!\n");
 
 	assert(state);
 
@@ -2856,8 +2886,10 @@ drm_assign_planes(struct weston_output *output_base)
 
 		/* If this view doesn't touch our output at all, there's no
 		 * reason to do anything with it. */
-		if (!(ev->output_mask & (1u << output->base.id)))
+		if (!(ev->output_mask & (1u << output->base.id))) {
+			j++;
 			continue;
+		}
 
 		/* Test whether this buffer can ever go into a plane:
 		 * non-shm, or small enough to be a cursor.
@@ -2889,10 +2921,14 @@ drm_assign_planes(struct weston_output *output_base)
 			}
 		}
 
-		if (target_plane)
+		if (target_plane) {
 			weston_view_move_to_plane(ev, &target_plane->base);
-		else
+		} else {
 			weston_view_move_to_plane(ev, primary);
+			k++;
+		}
+
+		i++;
 
 		if (!target_plane ||
 		    target_plane->type == WDRM_PLANE_TYPE_CURSOR) {
@@ -2905,6 +2941,8 @@ drm_assign_planes(struct weston_output *output_base)
 			ev->psf_flags = WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY;
 		}
 	}
+
+	weston_log("[%d,%d] %d visible (%d primary), %d ignored\n", output->base.width * output->base.current_scale, output->base.height * output->base.current_scale, i, k, j);
 
 	/* We rely on ev->cursor_view being both an accurate reflection of the
 	 * cursor plane's state, but also being maintained across repaints to
