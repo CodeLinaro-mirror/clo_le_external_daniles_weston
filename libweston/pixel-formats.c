@@ -125,7 +125,7 @@ static const struct pixel_format_info pixel_format_table[] = {
 		.format = DRM_FORMAT_RGB565,
 		.depth = 16,
 		.bpp = 16,
-		.gl_type = GL_RGB,
+		.gl_format = GL_RGB,
 		.gl_type = GL_UNSIGNED_SHORT_5_6_5,
 	},
 	{

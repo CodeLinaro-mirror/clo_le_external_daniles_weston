@@ -98,7 +98,7 @@ deps_session_helper = [
 ]
 
 if get_option('backend_drm')
-	dep_drm = dependency('libdrm', version: '>= 2.4.30')
+	dep_drm = dependency('libdrm', version: '>= 2.4.74')
 	deps_session_helper += dep_drm
 	config_h.set('HAVE_LIBDRM', '1')
 endif
@@ -170,6 +170,13 @@ if get_option('backend_drm')
 
 	if dep_drm.version().version_compare('>= 2.4.71')
 		config_h.set('HAVE_DRM_ADDFB2_MODIFIERS', '1')
+	endif
+
+	# XXX: Will be 2.4.75 ... ?
+	if dep_drm.version().version_compare('>= 2.4.74')
+		config_h.set('HAVE_DRM_GETPLANE2', '1')
+	else
+		error('did not expect drm v@0@'.format(dep_drm.version()))
 	endif
 
 	plugin_drm = shared_library('drm-backend',
