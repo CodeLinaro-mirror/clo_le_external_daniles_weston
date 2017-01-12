@@ -334,7 +334,11 @@ struct drm_plane {
 
 	struct wl_list link;
 
-	uint32_t formats[];
+	struct {
+		uint32_t format;
+		uint32_t count_modifiers;
+		uint64_t *modifiers;
+	} formats[];
 };
 
 struct drm_output {
@@ -2460,7 +2464,19 @@ drm_output_prepare_overlay_view(struct drm_output_state *output_state,
 
 		/* Check whether the format is supported */
 		for (i = 0; i < p->count_formats; i++) {
-			if (p->formats[i] == fb->format->format)
+			unsigned int j;
+
+			if (p->formats[i].format != fb->format->format)
+				continue;
+
+			if (!fb->modifier)
+				break;
+
+			for (j = 0; j < p->formats[i].count_modifiers; j++) {
+				if (p->formats[i].modifiers[j] == fb->modifier)
+					break;
+			}
+			if (j != p->formats[i].count_modifiers)
 				break;
 		}
 		if (i == p->count_formats)
@@ -3195,6 +3211,43 @@ init_pixman(struct drm_backend *b)
 }
 
 /**
+ * Populates the formats array for a drm_plane.
+ */
+#ifdef HAVE_DRM_GETPLANE2
+static bool
+populate_modifiers(struct drm_plane *plane, const drmModePlane *kplane,
+		   int fmt_idx)
+{
+	unsigned int j;
+	unsigned int k = 0;
+	uint64_t *modifiers = NULL;
+	unsigned int size_modifiers = 0;
+
+	for (j = 0; j < kplane->count_format_modifiers; j++) {
+		struct drm_format_modifier *mod;
+		mod = &kplane->format_modifiers[j];
+		if (!(mod->formats & (1 << fmt_idx)))
+			continue;
+
+		if (size_modifiers <= k) {
+			size_modifiers += 8;
+			modifiers = realloc(modifiers,
+					    size_modifiers *
+					      sizeof(modifiers[0]));
+			if (!modifiers)
+				return false;
+		}
+		modifiers[k++] = mod->modifier;
+	}
+
+	plane->formats[fmt_idx].modifiers = modifiers;
+	plane->formats[fmt_idx].count_modifiers = k;
+
+	return true;
+}
+#endif
+
+/**
  * Create a drm_plane for a hardware plane
  *
  * Creates one drm_plane structure for a hardware plane, and initialises its
@@ -3233,7 +3286,7 @@ drm_plane_create(struct drm_backend *b, const drmModePlane *kplane,
 		       (type == WDRM_PLANE_TYPE_OVERLAY || (output && format)));
 
 	plane = zalloc(sizeof(*plane) +
-		       (sizeof(uint32_t) * num_formats));
+		       (sizeof(plane->formats[0]) * num_formats));
 	if (!plane) {
 		weston_log("%s: out of memory\n", __func__);
 		return NULL;
@@ -3244,17 +3297,26 @@ drm_plane_create(struct drm_backend *b, const drmModePlane *kplane,
 	plane->state_cur->complete = true;
 
 	if (kplane) {
+		uint32_t i;
+
 		plane->possible_crtcs = kplane->possible_crtcs;
 		plane->plane_id = kplane->plane_id;
 		plane->count_formats = kplane->count_formats;
-		memcpy(plane->formats, kplane->formats,
-		       kplane->count_formats * sizeof(kplane->formats[0]));
+		for (i = 0; i < kplane->count_formats; i++) {
+			plane->formats[i].format = kplane->formats[i];
+#ifdef HAVE_DRM_GETPLANE2
+			if (!populate_modifiers(plane, kplane, i)) {
+				weston_log("%s: out of memory\n", __func__);
+				return NULL;
+			}
+#endif
+		}
 	}
 	else {
 		plane->possible_crtcs = (1 << output->pipe);
 		plane->plane_id = 0;
 		plane->count_formats = 1;
-		plane->formats[0] = format;
+		plane->formats[0].format = format;
 	}
 
 	if (!plane_properties_init(plane)) {
@@ -3374,7 +3436,11 @@ create_sprites(struct drm_backend *b)
 	}
 
 	for (i = 0; i < kplane_res->count_planes; i++) {
+#ifdef HAVE_DRM_GETPLANE2
+		kplane = drmModeGetPlane2(b->drm.fd, kplane_res->planes[i]);
+#else
 		kplane = drmModeGetPlane(b->drm.fd, kplane_res->planes[i]);
+#endif
 		if (!kplane)
 			continue;
 

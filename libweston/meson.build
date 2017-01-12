@@ -172,6 +172,11 @@ if get_option('backend_drm')
 		config_h.set('HAVE_DRM_ADDFB2_MODIFIERS', '1')
 	endif
 
+	# XXX: Will be 2.4.75 ... ?
+	if dep_drm.version().version_compare('>= 2.4.74')
+		config_h.set('HAVE_DRM_GETPLANE2', '1')
+	endif
+
 	plugin_drm = shared_library('drm-backend',
 		files_drm,
 		include_directories: include_directories('..', '../shared'),
