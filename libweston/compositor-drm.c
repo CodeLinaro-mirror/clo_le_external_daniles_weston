@@ -2251,7 +2251,8 @@ drm_output_apply_state(struct drm_output_state *state,
 
 static int
 drm_output_repaint(struct weston_output *output_base,
-		   pixman_region32_t *damage)
+		   pixman_region32_t *damage,
+		   void *repaint_data)
 {
 	struct drm_output *output = to_drm_output(output_base);
 	struct drm_plane_state *scanout_state;

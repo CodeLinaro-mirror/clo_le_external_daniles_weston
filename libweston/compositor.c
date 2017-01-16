@@ -2248,7 +2248,7 @@ weston_output_take_feedback_list(struct weston_output *output,
 }
 
 static int
-weston_output_repaint(struct weston_output *output)
+weston_output_repaint(struct weston_output *output, void *repaint_data)
 {
 	struct weston_compositor *ec = output->compositor;
 	struct weston_view *ev;
@@ -2300,7 +2300,7 @@ weston_output_repaint(struct weston_output *output)
 	if (output->dirty)
 		weston_output_update_matrix(output);
 
-	r = output->repaint(output, &output_damage);
+	r = output->repaint(output, &output_damage, repaint_data);
 
 	pixman_region32_fini(&output_damage);
 
@@ -2331,8 +2331,8 @@ weston_output_schedule_repaint_reset(struct weston_output *output)
 }
 
 static void
-weston_output_maybe_repaint(struct weston_output *output,
-			    struct timespec *now)
+weston_output_maybe_repaint(struct weston_output *output, struct timespec *now,
+			    void *repaint_data)
 {
 	struct weston_compositor *compositor = output->compositor;
 	int ret;
@@ -2365,7 +2365,7 @@ weston_output_maybe_repaint(struct weston_output *output,
 	 * something later schedules a successful repaint. As repainting may
 	 * take some time, re-read our clock as a courtesy to the next
 	 * output. */
-	ret = weston_output_repaint(output);
+	ret = weston_output_repaint(output, repaint_data);
 	weston_compositor_read_presentation_clock(compositor, now);
 	if (ret != 0)
 		goto err;
@@ -2415,10 +2415,18 @@ output_repaint_timer_handler(void *data)
 	struct weston_compositor *compositor = data;
 	struct weston_output *output;
 	struct timespec now;
+	void *repaint_data = NULL;
 
 	weston_compositor_read_presentation_clock(compositor, &now);
+
+	if (compositor->backend->repaint_begin)
+		repaint_data = compositor->backend->repaint_begin(compositor);
+
 	wl_list_for_each(output, &compositor->output_list, link)
-		weston_output_maybe_repaint(output, &now);
+		weston_output_maybe_repaint(output, &now, repaint_data);
+
+	if (compositor->backend->repaint_flush)
+		compositor->backend->repaint_flush(compositor, repaint_data);
 
 	output_repaint_timer_arm(compositor);
 
