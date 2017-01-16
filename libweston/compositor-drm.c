@@ -2215,7 +2215,7 @@ drm_output_apply_state_atomic(struct drm_output_state *state,
 	else
 		flags |= DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
 
-	ret = drmModeAtomicCommit(backend->drm.fd, req, flags, output);
+	ret = drmModeAtomicCommit(backend->drm.fd, req, flags, backend);
 	if (mode == DRM_OUTPUT_APPLY_STATE_TEST)
 		return ret;
 
@@ -2424,15 +2424,34 @@ page_flip_handler(int fd, unsigned int frame,
 	drm_output_update_complete(output, flags, sec, usec);
 }
 
+static struct drm_output *
+find_output_by_crtc_id(struct drm_backend *b, uint32_t crtc_id)
+{
+	struct drm_output *output;
+
+	wl_list_for_each(output, &b->compositor->output_list, base.link) {
+		if (output->crtc_id == crtc_id)
+			return output;
+	}
+
+	return NULL;
+}
+
 static void
-atomic_flip_handler(int fd, unsigned int frame,
+atomic_flip_handler(int fd, unsigned int crtc_id, unsigned int frame,
 		    unsigned int sec, unsigned int usec, void *data)
 {
-	struct drm_output *output = data;
-	struct drm_backend *b = to_drm_backend(output->base.compositor);
+	struct drm_backend *b = data;
+	struct drm_output *output = find_output_by_crtc_id(b, crtc_id);
 	uint32_t flags = WP_PRESENTATION_FEEDBACK_KIND_VSYNC |
 			 WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION |
 			 WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK;
+
+	/* During the initial modeset, we can disable CRTCs which we don't
+	 * actually handle during normal operation; this will give us events
+	 * for unknown outputs. Ignore them. */
+	if (!output)
+		return;
 
 	drm_output_update_msc(output, frame);
 
@@ -3060,10 +3079,12 @@ on_drm_input(int fd, uint32_t mask, void *data)
 	drmEventContext evctx;
 
 	memset(&evctx, 0, sizeof evctx);
-	evctx.version = DRM_EVENT_CONTEXT_VERSION;
+	evctx.version = 3;
+#ifdef HAVE_DRM_ATOMIC
 	if (b->atomic_modeset)
-		evctx.page_flip_handler = atomic_flip_handler;
+		evctx.page_flip_handler2 = atomic_flip_handler;
 	else
+#endif
 		evctx.page_flip_handler = page_flip_handler;
 	evctx.vblank_handler = vblank_handler;
 	drmHandleEvent(fd, &evctx);
