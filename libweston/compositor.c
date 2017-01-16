@@ -2330,12 +2330,15 @@ weston_output_schedule_repaint_reset(struct weston_output *output)
 	TL_POINT("core_repaint_exit_loop", TLP_OUTPUT(output), TLP_END);
 }
 
-static int
-output_repaint_timer_handler(void *data)
+static void
+weston_output_maybe_repaint(struct weston_output *output,
+			    struct timespec *now)
 {
-	struct weston_output *output = data;
 	struct weston_compositor *compositor = output->compositor;
 	int ret;
+	uint32_t now_ms = now->tv_sec * 1000 + now->tv_nsec / 1000000;
+
+	weston_log("[%s] MAYBE? now %d, next repaint %d, needed %d, scheduled %d\n", output->name, now_ms, output->next_repaint, output->repaint_needed, output->repaint_scheduled);
 
 	/* If we're sleeping, drop the repaint machinery entirely; we will
 	 * explicitly repaint all outputs when we come back. */
@@ -2348,17 +2351,77 @@ output_repaint_timer_handler(void *data)
 	if (!output->repaint_needed)
 		goto err;
 
+	/* We're not ready yet; keep repaint_scheduled so we know to
+	 * return here later. */
+	if (output->next_repaint == 0 || now_ms < output->next_repaint - 1)
+		return;
+
+	output->next_repaint = 0;
+
+	weston_log("[%s] repainting!\n", output->name);
+
 	/* If repaint fails, we aren't going to get weston_output_finish_frame
 	 * to trigger a new repaint, so drop it from repaint and hope
-	 * something later schedules a successful repaint. */
+	 * something later schedules a successful repaint. As repainting may
+	 * take some time, re-read our clock as a courtesy to the next
+	 * output. */
 	ret = weston_output_repaint(output);
+	weston_compositor_read_presentation_clock(compositor, now);
 	if (ret != 0)
 		goto err;
 
-	return 0;
+	return;
 
 err:
+	output->next_repaint = 0;
+	weston_log("[%s] descheduling repaint\n", output->name);
 	weston_output_schedule_repaint_reset(output);
+}
+
+static void
+output_repaint_timer_arm(struct weston_compositor *compositor)
+{
+	struct weston_output *output;
+	uint32_t first_time = 0xffffffff;
+	struct timespec now;
+	uint32_t now_ms;
+
+	wl_list_for_each(output, &compositor->output_list, link) {
+		weston_log("[%s] ARM: next repaint %d, needed %d, scheduled %d\n", output->name, output->next_repaint, output->repaint_needed, output->repaint_scheduled);
+		if (output->next_repaint != 0 &&
+		    output->next_repaint < first_time)
+			first_time = output->next_repaint;
+	}
+	weston_compositor_read_presentation_clock(compositor, &now);
+	now_ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+
+	weston_log("first time: %d, now %d\n", first_time, now_ms);
+
+	if (first_time == 0xffffffff)
+		return;
+
+	if (first_time <= now_ms + 1)
+		first_time = 1;
+	else
+		first_time -= now_ms;
+
+	weston_log("armed repaint timer for %d ms\n", first_time);
+	wl_event_source_timer_update(compositor->repaint_timer, first_time);
+}
+
+static int
+output_repaint_timer_handler(void *data)
+{
+	struct weston_compositor *compositor = data;
+	struct weston_output *output;
+	struct timespec now;
+
+	weston_compositor_read_presentation_clock(compositor, &now);
+	wl_list_for_each(output, &compositor->output_list, link)
+		weston_output_maybe_repaint(output, &now);
+
+	output_repaint_timer_arm(compositor);
+
 	return 0;
 }
 
@@ -2371,17 +2434,23 @@ weston_output_finish_frame(struct weston_output *output,
 	int32_t refresh_nsec;
 	struct timespec now;
 	struct timespec next;
-	struct timespec remain;
-	int msec_rel = 0;
+	uint32_t now_ms;
+	int msec_rel;
 
 	TL_POINT("core_repaint_finished", TLP_OUTPUT(output),
 		 TLP_VBLANK(stamp), TLP_END);
 
+	weston_compositor_read_presentation_clock(compositor, &now);
+	now_ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+
 	/* If we haven't been supplied any timestamp at all, we don't have a
 	 * timebase to work against, so any delay just wastes time. Push a
 	 * repaint as soon as possible so we can get on with it. */
-	if (!stamp)
+	if (!stamp) {
+		weston_log("[%s] no time base; immediate repaint\n", output->name);
+		output->next_repaint = now_ms;
 		goto out;
+	}
 
 	refresh_nsec = millihz_to_nsec(output->current_mode->refresh);
 	weston_presentation_feedback_present_list(&output->feedback_list,
@@ -2390,12 +2459,11 @@ weston_output_finish_frame(struct weston_output *output,
 						  presented_flags);
 
 	output->frame_time = stamp->tv_sec * 1000 + stamp->tv_nsec / 1000000;
-	weston_compositor_read_presentation_clock(compositor, &now);
 
 	timespec_add_nsec(&next, stamp, refresh_nsec);
 	timespec_add_nsec(&next, &next, -compositor->repaint_msec * 1000000);
-	timespec_sub(&remain, &next, &now);
-	msec_rel = timespec_to_nsec(&remain) / 1000000;
+	output->next_repaint = next.tv_sec * 1000 + next.tv_nsec / 1000000;
+	msec_rel = output->next_repaint - now_ms;
 
 	if (msec_rel < -1000 || msec_rel > 1000) {
 		static bool warned;
@@ -2413,13 +2481,11 @@ weston_output_finish_frame(struct weston_output *output,
 	 * the deadline of the next frame, to give clients a more predictable
 	 * timing of the repaint cycle to lock on. */
 	if (presented_flags == WP_PRESENTATION_FEEDBACK_INVALID && msec_rel < 0)
-		msec_rel += refresh_nsec / 1000000;
+		output->next_repaint += refresh_nsec / 1000000;
 
+	weston_log("[%s] legit timestamp; next repaint %d\n", output->name, output->next_repaint);
 out:
-	if (msec_rel < 1)
-		output_repaint_timer_handler(output);
-	else
-		wl_event_source_timer_update(output->repaint_timer, msec_rel);
+	output_repaint_timer_arm(compositor);
 }
 
 static void
@@ -2492,10 +2558,13 @@ weston_output_schedule_repaint(struct weston_output *output)
 	if (!output->repaint_needed)
 		TL_POINT("core_repaint_req", TLP_OUTPUT(output), TLP_END);
 
+	weston_log("[%s] repaint scheduled (was %d)\n", output->name, output->repaint_scheduled);
 	loop = wl_display_get_event_loop(compositor->wl_display);
 	output->repaint_needed = 1;
-	if (output->repaint_scheduled)
+	if (output->repaint_scheduled) {
+		output_repaint_timer_arm(compositor);
 		return;
+	}
 
 	wl_event_loop_add_idle(loop, idle_repaint, output);
 	output->repaint_scheduled = 1;
@@ -4330,8 +4399,6 @@ weston_output_transform_coordinate(struct weston_output *output,
 static void
 weston_output_enable_undo(struct weston_output *output)
 {
-	wl_event_source_remove(output->repaint_timer);
-
 	wl_global_destroy(output->global);
 
 	pixman_region32_fini(&output->region);
@@ -4513,7 +4580,6 @@ weston_output_enable(struct weston_output *output)
 {
 	struct weston_compositor *c = output->compositor;
 	struct weston_output *iterator;
-	struct wl_event_loop *loop;
 	int x = 0, y = 0;
 
 	assert(output->enable);
@@ -4553,10 +4619,6 @@ weston_output_enable(struct weston_output *output)
 	wl_list_init(&output->resource_list);
 	wl_list_init(&output->feedback_list);
 	wl_list_init(&output->link);
-
-	loop = wl_display_get_event_loop(c->wl_display);
-	output->repaint_timer = wl_event_loop_add_timer(loop,
-					output_repaint_timer_handler, output);
 
 	/* Invert the output id pool and look for the lowest numbered
 	 * switch (the least significant bit).  Take that bit's position
@@ -5059,6 +5121,9 @@ weston_compositor_create(struct wl_display *display, void *user_data)
 
 	loop = wl_display_get_event_loop(ec->wl_display);
 	ec->idle_source = wl_event_loop_add_timer(loop, idle_handler, ec);
+	ec->repaint_timer =
+		wl_event_loop_add_timer(loop, output_repaint_timer_handler,
+					ec);
 
 	weston_layer_init(&ec->fade_layer, &ec->layer_list);
 	weston_layer_init(&ec->cursor_layer, &ec->fade_layer.link);
